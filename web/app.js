@@ -1,0 +1,3911 @@
+import { VOCAB_DATA } from "/data/vocab.js";
+import { GRAMMAR_DATA } from "/data/grammar.js";
+import { LISTENING_DATA } from "/data/listening.js";
+import { READING_DATA, QUIZ_DATA } from "/data/reading_quiz.js";
+import {
+  escapeHtml,
+  stripRuby,
+  renderRuby,
+  renderSegmentedLines,
+  renderKakasiLines,
+  computeNextSrs,
+  previewIntervalLabel,
+  buildDailySrsQueue,
+  buildVocabChallengeQuestions,
+  todayKey,
+  audioEngine,
+  resolveTtsConfig,
+  getJapaneseSystemVoices,
+  parseSubtitle,
+  parseVocabCsv,
+  DEFAULT_KEYBINDS,
+  KEYBIND_PRESETS,
+  normalizeEventKey,
+  formatKeyLabel,
+  resolveKeybinds,
+  reorderWithDeferred,
+  classifyCardSwipe,
+  resolveStudyFontScale,
+  STUDY_FONT_SCALE_MIN,
+  STUDY_FONT_SCALE_MAX,
+  loadPersistedState,
+  persistState,
+  setBackendMode,
+  setSyncListener,
+  loadSyncConfig,
+  saveSyncConfig,
+  resolveSyncUrl,
+  syncWithCloud
+} from "/lib.js";
+import {
+  playSfx,
+  mountDataSphere,
+  bindTiltCards,
+  initMagnificationDock,
+  bindScrubSliders
+} from "/motion.js";
+import { initDebugMode } from "/debug.js";
+
+const VIEW_TITLES = {
+  dashboard: "备考看板",
+  vocab: "背单词 SRS",
+  grammar: "语法与刷题",
+  listening: "精听与听抄",
+  reading: "阅读与划词",
+  notebook: "生词与错题本"
+};
+
+let state = null;
+let currentView = "dashboard";
+let extendedVocab = [];
+let vocabCatalogLoaded = false;
+let unmountSphere = null;
+let vocabSwapTimer = null;
+let debugCtrl = null;
+
+// Ephemeral UI states per view
+const ui = {
+  vocabTab: "srs", // srs | challenge | browse
+  vocabFreqFilter: "ALL", // ALL | 精讲 | 高频 | 中频 | 低频
+  vocabBrowseQuery: "",
+  vocabBrowseStatus: "ALL", // ALL | new | learning | mastered | starred
+  vocabBrowsePage: 1,
+  vocabExtraNew: 0,
+  vocabCardId: null,
+  vocabFlipped: false,
+  vocabPracticeAll: false,
+  vocabDeferredIds: [],
+  vocabOptsOpen: false,
+  challengeDirection: "mix", // mix | jp2cn | cn2jp
+  challengeQueue: [],
+  challengeIndex: 0,
+  challengeSelected: null,
+  challengeCorrectCount: 0,
+  challengeWrongEntries: [],
+  grammarTab: "cards", // cards | list | quiz
+  grammarListQuery: "",
+  grammarExtraNew: 0,
+  grammarCardId: null,
+  grammarFlipped: false,
+  grammarReverse: false,
+  grammarDeferredIds: [],
+  grammarOptsOpen: false,
+  grammarSelectedId: GRAMMAR_DATA[0].id,
+  recordingKeyAction: null,
+  lastAutoSpokenKey: "",
+  quizCategory: "ALL", // ALL | 词汇 | 文法 | WRONG
+  quizIndex: 0,
+  quizSelectedOpt: null,
+  quizQueue: [],
+  listenTrackId: LISTENING_DATA[0].id,
+  listenSentenceIdx: 0,
+  listenRate: 1.0,
+  listenLoop: false,
+  listenShowText: true,
+  listenShowCn: true,
+  listenDictation: false,
+  listenDictInput: "",
+  listenDictResult: null,
+  localAudioUrl: null,
+  localAudioEl: null,
+  localTrack: null,
+  recording: false,
+  mediaRecorder: null,
+  shadowBlobUrl: null,
+  readingMode: "builtin", // builtin | custom
+  readingId: READING_DATA[0].id,
+  readingShowCn: false,
+  readingShowBreakdown: true,
+  readingAns: null,
+  customText: "",
+  customLinesHtml: "",
+  notebookTab: "vocab" // vocab | wrong | import
+};
+
+const sfx = (type) => playSfx(type, state?.sfxVolume ?? 0.35);
+
+const KEYBIND_META = [
+  { action: "flip", label: "翻开卡片 / 下一题", sub: "正面翻卡；刷题答完切下一题" },
+  { action: "skip", label: "跳过当前词 / 题", sub: "移至本轮队尾，不修改 SRS 记录" },
+  { action: "rate1", label: "1 · 生疏 / 选项 1", sub: "背词/语法评生疏，或刷题选 1" },
+  { action: "rate2", label: "2 · 模糊 / 选项 2", sub: "背词/语法评模糊，或刷题选 2" },
+  { action: "rate3", label: "3 · 熟悉 / 选项 3", sub: "背词/语法评熟悉，或刷题选 3" },
+  { action: "rate4", label: "4 · 秒杀 / 选项 4", sub: "背词/语法评秒杀，或刷题选 4" },
+  { action: "speakWord", label: "朗读当前单词/句型", sub: "触发 Edge-TTS 日语发音" },
+  { action: "speakExample", label: "朗读当前例句", sub: "触发当前词/语法例句朗读" },
+  { action: "star", label: "收藏 / 移出生词本", sub: "背单词时快速加入生词本" },
+  { action: "reverseGrammar", label: "语法倒推模式切换", sub: "中→日 / 日→中 切换" }
+];
+
+function getKeybinds() {
+  return resolveKeybinds(state?.keybinds);
+}
+
+function kb(action) {
+  return getKeybinds()[action];
+}
+
+function kLabel(action) {
+  return formatKeyLabel(kb(action));
+}
+
+function renderKeybindModal() {
+  const listEl = document.getElementById("keybind-list");
+  if (!listEl) return;
+  const binds = getKeybinds();
+  listEl.innerHTML = KEYBIND_META.map((item) => {
+    const isRec = ui.recordingKeyAction === item.action;
+    return `
+      <div class="keybind-row">
+        <div>
+          <div class="keybind-desc">${escapeHtml(item.label)}</div>
+          <div class="keybind-sub">${escapeHtml(item.sub)}</div>
+        </div>
+        <button class="keybind-btn ${isRec ? "recording" : ""}" data-kb-record="${item.action}">
+          ${isRec ? "请按键…" : escapeHtml(formatKeyLabel(binds[item.action]))}
+        </button>
+      </div>
+    `;
+  }).join("");
+
+  listEl.querySelectorAll("[data-kb-record]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      sfx("tap");
+      const act = btn.dataset.kbRecord;
+      ui.recordingKeyAction = ui.recordingKeyAction === act ? null : act;
+      renderKeybindModal();
+    });
+  });
+}
+
+function openKeybindModal() {
+  sfx("open");
+  ui.recordingKeyAction = null;
+  const modal = document.getElementById("shortcuts-modal");
+  modal?.classList.remove("hidden");
+  renderKeybindModal();
+}
+
+function closeKeybindModal() {
+  ui.recordingKeyAction = null;
+  document.getElementById("shortcuts-modal")?.classList.add("hidden");
+}
+
+// ===== Cloud Multi-Device Sync UI =====
+let lastAutoSyncAt = 0;
+
+function formatSyncTime(ts) {
+  if (!ts) return "从未同步";
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function updateCloudSyncBadge(status, detail = "") {
+  const btn = document.getElementById("btn-cloud-sync");
+  const label = document.getElementById("cloud-sync-label");
+  const gearDot = document.getElementById("gear-sync-dot");
+  const msStatus = document.getElementById("ms-sync-status");
+  if (btn) btn.classList.remove("synced", "syncing", "error", "pending");
+  if (gearDot) gearDot.className = "gear-sync-dot";
+  const cfg = loadSyncConfig();
+  if (!cfg.key) {
+    if (label) label.textContent = "云同步";
+    if (msStatus) msStatus.textContent = "未配置 →";
+    return;
+  }
+  if (status) {
+    btn?.classList.add(status);
+    gearDot?.classList.add(status);
+  }
+  const text = detail || (cfg.lastSyncAt ? "已同步" : "云同步");
+  if (label) label.textContent = text;
+  if (msStatus) msStatus.textContent = `${text} →`;
+}
+
+function renderSyncModalStatus(extraMsg = "") {
+  const box = document.getElementById("sync-modal-status");
+  if (!box) return;
+  const cfg = loadSyncConfig();
+  const url = resolveSyncUrl(cfg);
+  if (!cfg.key) {
+    box.textContent = extraMsg || "尚未配置同步口令。输入同一口令后，手机与电脑将自动双向同步。";
+    return;
+  }
+  const targetText = url ? (url === "/api/sync" ? "当前云端同源" : url) : "未填云端网址";
+  box.textContent = extraMsg || `已配置口令 · 目标：${targetText} · 上次同步：${formatSyncTime(cfg.lastSyncAt)}`;
+}
+
+function openSyncModal() {
+  sfx("open");
+  const modal = document.getElementById("sync-modal");
+  if (!modal) return;
+  const cfg = loadSyncConfig();
+  const keyInput = document.getElementById("sync-key-input");
+  const epInput = document.getElementById("sync-endpoint-input");
+  if (keyInput) keyInput.value = cfg.key || "";
+  if (epInput) epInput.value = cfg.endpoint || "";
+  renderSyncModalStatus();
+  modal.classList.remove("hidden");
+}
+
+function closeSyncModal() {
+  document.getElementById("sync-modal")?.classList.add("hidden");
+}
+
+// ===== Voice & Japanese TTS Customization Modal =====
+function getTtsConfig() {
+  return resolveTtsConfig(state?.ttsConfig);
+}
+
+function speakText(text, opts = {}) {
+  const cfg = getTtsConfig();
+  const sample = String(text || "").replace(/\s+/g, " ").trim().slice(0, 28);
+  debugCtrl?.log("TTS", `engine=${cfg.engine} rate=${cfg.rate}x text="${sample}"`);
+  return audioEngine.speak(text, {
+    voice: opts.voice || state?.voice || "ja-JP-NanamiNeural",
+    rate: opts.rate ?? null,
+    config: cfg,
+    onEnded: opts.onEnded || null
+  });
+}
+
+function speakVocabCardWord(card) {
+  if (!card) return;
+  const cfg = getTtsConfig();
+  const payload = cfg.wordReadMode === "reading" && card.reading ? card.reading : card.word;
+  return speakText(payload);
+}
+
+function populateSystemJapaneseVoices() {
+  const sel = document.getElementById("tts-system-voice");
+  const hint = document.getElementById("tts-system-hint");
+  if (!sel) return;
+  const cfg = getTtsConfig();
+  const jpVoices = getJapaneseSystemVoices();
+  if (!jpVoices.length) {
+    sel.innerHTML = `<option value="">未检测到设备日语声线</option>`;
+    if (hint) {
+      hint.textContent = "⚠ 当前设备未安装系统日语语音包（已自动拦截以防误读成中文），建议保持「自动推荐」或「云端标准日语」。";
+    }
+    return;
+  }
+  sel.innerHTML =
+    `<option value="">自动选择系统默认日语声线</option>` +
+    jpVoices
+      .map((v) => {
+        const val = v.voiceURI || v.name;
+        const selected = cfg.systemVoice === val || cfg.systemVoice === v.name ? "selected" : "";
+        return `<option value="${escapeHtml(val)}" ${selected}>${escapeHtml(v.name)} (${escapeHtml(v.lang)})</option>`;
+      })
+      .join("");
+  if (hint) {
+    hint.textContent = `已检测到 ${jpVoices.length} 个日语系统声线（仅列出 ja-JP，绝不混入中文声线）。`;
+  }
+}
+
+function syncVoiceModalFields() {
+  const cfg = getTtsConfig();
+  const engEl = document.getElementById("tts-engine-select");
+  const edgeWrap = document.getElementById("voice-edge-wrap");
+  const sysWrap = document.getElementById("voice-system-wrap");
+  const customWrap = document.getElementById("voice-custom-wrap");
+  const voiceSel = document.getElementById("voice-select");
+  const customUrlEl = document.getElementById("tts-custom-url");
+  const rateRange = document.getElementById("tts-rate-range");
+  const rateLabel = document.getElementById("tts-rate-label");
+  const wordModeEl = document.getElementById("tts-word-mode");
+  const autoWordEl = document.getElementById("tts-auto-word");
+  const autoExEl = document.getElementById("tts-auto-example");
+
+  if (engEl) engEl.value = cfg.engine;
+  if (voiceSel) voiceSel.value = state.voice || "ja-JP-NanamiNeural";
+  if (customUrlEl) customUrlEl.value = cfg.customUrl || "";
+  if (rateRange) rateRange.value = String(cfg.rate);
+  if (rateLabel) rateLabel.textContent = `${cfg.rate.toFixed(2)}x`;
+  if (wordModeEl) wordModeEl.value = cfg.wordReadMode;
+  if (autoWordEl) autoWordEl.checked = cfg.autoSpeakWord;
+  if (autoExEl) autoExEl.checked = cfg.autoSpeakExample;
+
+  edgeWrap?.classList.toggle("hidden", cfg.engine !== "auto");
+  sysWrap?.classList.toggle("hidden", cfg.engine !== "system");
+  customWrap?.classList.toggle("hidden", cfg.engine !== "custom");
+  populateSystemJapaneseVoices();
+}
+
+function openMobileSettingsModal() {
+  sfx("open");
+  const furiMob = document.getElementById("toggle-furigana-mobile");
+  if (furiMob) furiMob.checked = state.showFurigana;
+  const themeLbl = document.getElementById("ms-theme-status");
+  if (themeLbl) themeLbl.textContent = state.theme === "dark" ? "护眼深色 · 点此切浅色" : "极简浅色 · 点此切深色";
+  const voiceLbl = document.getElementById("ms-voice-status");
+  if (voiceLbl) {
+    const cfg = getTtsConfig();
+    voiceLbl.textContent = `${cfg.rate.toFixed(2)}x · 设置 →`;
+  }
+  document.getElementById("mobile-settings-modal")?.classList.remove("hidden");
+}
+
+function closeMobileSettingsModal() {
+  document.getElementById("mobile-settings-modal")?.classList.add("hidden");
+}
+
+function openVoiceModal() {
+  sfx("open");
+  syncVoiceModalFields();
+  document.getElementById("voice-modal")?.classList.remove("hidden");
+}
+
+function closeVoiceModal() {
+  document.getElementById("voice-modal")?.classList.add("hidden");
+}
+
+function updateTtsConfig(patch) {
+  state.ttsConfig = resolveTtsConfig({ ...getTtsConfig(), ...patch });
+  persistState(state);
+  syncVoiceModalFields();
+}
+
+async function runCloudSync(mode = "merge", { silent = false, cfgOverride = null } = {}) {
+  const res = await syncWithCloud(state, cfgOverride, mode);
+  if (res.ok) {
+    lastAutoSyncAt = Date.now();
+    if (res.state) {
+      state = res.state;
+      applyThemeAndFurigana();
+      updateBadges();
+      render();
+    }
+    renderSyncModalStatus(`✅ 同步成功（${formatSyncTime(res.updatedAt)}）`);
+    if (!silent) {
+      sfx("success");
+      toast(res.emptyRemote ? "云端暂无记录，保留本地进度" : "☁ 已完成多端云同步");
+    }
+  } else {
+    renderSyncModalStatus(`⚠ ${res.error}`);
+    if (!silent) toast(`云同步失败：${res.error}`);
+  }
+  return res;
+}
+
+// ===== Helpers =====
+const FEATURED_VOCAB = VOCAB_DATA.map((v) => ({ ...v, featured: true, freq: "精讲" }));
+
+function allVocab() {
+  return [...(state.customVocab || []), ...FEATURED_VOCAB, ...extendedVocab];
+}
+
+function getSeenToday(kind) {
+  const key = todayKey();
+  return state.dailyNewSeen?.[key]?.[kind] || [];
+}
+
+function markSeenNewToday(kind, id) {
+  const key = todayKey();
+  if (!state.dailyNewSeen) state.dailyNewSeen = {};
+  if (!state.dailyNewSeen[key]) state.dailyNewSeen[key] = { vocab: [], grammar: [] };
+  const arr = state.dailyNewSeen[key][kind];
+  if (!arr.includes(id)) arr.push(id);
+}
+
+function getVocabPoolByFilters() {
+  let pool = filteredByLevel(allVocab());
+  if (ui.vocabFreqFilter === "精讲") pool = pool.filter((v) => v.featured || v.custom);
+  else if (ui.vocabFreqFilter !== "ALL") pool = pool.filter((v) => v.freq === ui.vocabFreqFilter);
+  return pool;
+}
+
+function getVocabDailyQueue() {
+  const limit = (state.dailyNewVocabLimit ?? 20) + ui.vocabExtraNew;
+  const info = buildDailySrsQueue(getVocabPoolByFilters(), state.srsVocab, getSeenToday("vocab"), limit);
+  info.queue = reorderWithDeferred(info.queue, ui.vocabDeferredIds);
+  return info;
+}
+
+function getGrammarDailyQueue() {
+  const limit = (state.dailyNewGrammarLimit ?? 10) + ui.grammarExtraNew;
+  const info = buildDailySrsQueue(filteredByLevel(GRAMMAR_DATA), state.srsGrammar, getSeenToday("grammar"), limit);
+  info.queue = reorderWithDeferred(info.queue, ui.grammarDeferredIds);
+  return info;
+}
+
+// Words already reviewed at least once (have an SRS record), respecting N2/N1 level filter
+function getStudiedChallengeVocab() {
+  const srs = state?.srsVocab || {};
+  return filteredByLevel(allVocab()).filter((v) => srs[v.id]);
+}
+
+function rebuildVocabChallenge() {
+  const studied = getStudiedChallengeVocab();
+  const pool = filteredByLevel(allVocab());
+  ui.challengeQueue = buildVocabChallengeQuestions({
+    studied,
+    distractorPool: pool,
+    direction: ui.challengeDirection
+  });
+  ui.challengeIndex = 0;
+  ui.challengeSelected = null;
+  ui.challengeCorrectCount = 0;
+  ui.challengeWrongEntries = [];
+}
+
+function filteredByLevel(items) {
+  if (state.levelFilter === "ALL") return items;
+  return items.filter((item) => item.level === state.levelFilter);
+}
+
+function setLevelFilter(level) {
+  sfx("tap");
+  state.levelFilter = level;
+  ui.vocabCardId = null;
+  ui.grammarCardId = null;
+  ui.vocabPracticeAll = false;
+  ui.vocabBrowsePage = 1;
+  ui.challengeQueue = [];
+  rebuildQuizQueue();
+  persistState(state);
+  applyThemeAndFurigana();
+  updateBadges();
+  render();
+}
+
+function logStudy(type, count = 1) {
+  const key = todayKey();
+  if (!state.dailyLog[key]) {
+    state.dailyLog[key] = { vocab: 0, grammar: 0, quiz: 0, listen: 0, reading: 0 };
+  }
+  state.dailyLog[key][type] = (state.dailyLog[key][type] || 0) + count;
+  persistState(state);
+}
+
+function toast(msg) {
+  const wrap = document.getElementById("toast-container");
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 2500);
+}
+
+function updateBadges() {
+  const dueVocab = getVocabDailyQueue().queue.length;
+  const dueGrammar = getGrammarDailyQueue().queue.length;
+  const nbCount = (state.starredVocab?.length || 0) + (state.wrongQuizIds?.length || 0);
+
+  const bv = document.getElementById("badge-vocab");
+  const bg = document.getElementById("badge-grammar");
+  const bn = document.getElementById("badge-notebook");
+  if (bv) bv.textContent = dueVocab ? (dueVocab > 99 ? "99+" : String(dueVocab)) : "";
+  if (bg) bg.textContent = dueGrammar ? String(dueGrammar) : "";
+  if (bn) bn.textContent = nbCount ? String(nbCount) : "";
+}
+
+function applyThemeAndFurigana() {
+  document.documentElement.setAttribute("data-theme", state.theme || "light");
+  document.body.classList.toggle("hide-furigana", !state.showFurigana);
+  const furiEl = document.getElementById("toggle-furigana");
+  if (furiEl) furiEl.checked = !!state.showFurigana;
+  const voiceEl = document.getElementById("voice-select");
+  if (voiceEl) voiceEl.value = state.voice || "ja-JP-NanamiNeural";
+  document.querySelectorAll(".seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.level === state.levelFilter);
+  });
+  syncGlobalSfxSliders();
+}
+
+function syncGlobalSfxSliders() {
+  const vol = state?.sfxVolume ?? 0.35;
+  document.querySelectorAll('[data-scrub="sfxVolume"]').forEach((sl) => {
+    sl.dataset.value = String(vol);
+    sl.style.setProperty("--pct", `${Math.round(vol * 100)}%`);
+    const out = sl.querySelector("[data-scrub-val]");
+    if (out) out.textContent = `${Math.round(vol * 100)}%`;
+  });
+}
+
+function handleScrubChange(key, value, commit) {
+  if (key === "sfxVolume") {
+    state.sfxVolume = value;
+    syncGlobalSfxSliders();
+    if (commit) {
+      persistState(state);
+      sfx("tap");
+    }
+  } else if (key === "studyFontScale") {
+    const scale = resolveStudyFontScale(value);
+    state.studyFontScale = scale;
+    const root = document.getElementById("app-content");
+    if (root) root.style.setProperty("--fc-word-scale", String(scale / 100));
+    if (commit) persistState(state);
+  } else if (key === "dailyNewVocabLimit") {
+    const mapped = value >= 60 ? 9999 : value;
+    state.dailyNewVocabLimit = mapped;
+    ui.vocabExtraNew = 0;
+    if (commit) {
+      persistState(state);
+      sfx("tap");
+      updateBadges();
+      render();
+      toast(mapped >= 9999 ? "已设为每日新词不限" : `每日新词上限已调整为 ${mapped} 词`);
+    }
+  }
+}
+
+// ===== Instant Dictionary Lookup Drawer (Compact Bottom Sheet on Mobile) =====
+let activeLookupTokenEl = null;
+
+function setLookupExpanded(expanded) {
+  const drawer = document.getElementById("lookup-drawer");
+  const toggleBtn = document.getElementById("btn-toggle-lookup-size");
+  if (!drawer) return;
+  drawer.classList.toggle("expanded", Boolean(expanded));
+  if (toggleBtn) toggleBtn.textContent = expanded ? "收起" : "展开";
+}
+
+function closeLookup() {
+  const drawer = document.getElementById("lookup-drawer");
+  drawer?.classList.add("hidden");
+  drawer?.classList.remove("expanded");
+  const toggleBtn = document.getElementById("btn-toggle-lookup-size");
+  if (toggleBtn) toggleBtn.textContent = "展开";
+  document.getElementById("app-content")?.classList.remove("lookup-open");
+  if (activeLookupTokenEl) {
+    activeLookupTokenEl.classList.remove("active-tok");
+    activeLookupTokenEl = null;
+  }
+}
+
+async function openLookup(rawQuery, anchorEl = null) {
+  const query = stripRuby(rawQuery).trim();
+  if (!query) return;
+  sfx("open");
+
+  const drawer = document.getElementById("lookup-drawer");
+  const wordEl = document.getElementById("lookup-word");
+  const editInput = document.getElementById("lookup-edit-input");
+  const readingEl = document.getElementById("lookup-reading");
+  const bodyEl = document.getElementById("lookup-body");
+  const ttsBtn = document.getElementById("lookup-tts-btn");
+  const contentEl = document.getElementById("app-content");
+
+  if (activeLookupTokenEl && activeLookupTokenEl !== anchorEl) {
+    activeLookupTokenEl.classList.remove("active-tok");
+  }
+  if (anchorEl) {
+    activeLookupTokenEl = anchorEl;
+    activeLookupTokenEl.classList.add("active-tok");
+  }
+
+  drawer.classList.remove("hidden");
+  contentEl?.classList.add("lookup-open");
+  wordEl.textContent = query;
+  if (editInput) editInput.value = query;
+  readingEl.textContent = "解析读音中…";
+  ttsBtn.onclick = () => speakText(query);
+
+  // Keep tapped word cleanly visible in upper viewport above compact bottom sheet on mobile
+  if (anchorEl && contentEl && window.innerWidth <= 760) {
+    requestAnimationFrame(() => {
+      const rect = anchorEl.getBoundingClientRect();
+      const safeLimit = window.innerHeight * 0.48;
+      if (rect.bottom > safeLimit || rect.top < 96) {
+        const delta = rect.top - window.innerHeight * 0.24;
+        contentEl.scrollBy({ top: delta, behavior: "smooth" });
+      }
+    });
+  }
+
+  const qLower = query.toLowerCase();
+  const exact = [];
+  const prefix = [];
+  const partial = [];
+  for (const v of allVocab()) {
+    if (v.word === query || v.reading === query) {
+      exact.push(v);
+    } else if (v.word.startsWith(query) || v.reading.startsWith(query)) {
+      if (prefix.length < 6) prefix.push(v);
+    } else if (
+      partial.length < 8 &&
+      (v.word.includes(query) ||
+        (v.word.length >= 2 && query.includes(v.word)) ||
+        v.meaning.toLowerCase().includes(qLower))
+    ) {
+      partial.push(v);
+    }
+    if (exact.length >= 6) break;
+  }
+  const vocabMatches = [...exact, ...prefix, ...partial].slice(0, 6);
+
+  const grammarMatches = GRAMMAR_DATA.filter(
+    (g) =>
+      g.pattern.includes(query) ||
+      query.includes(g.pattern.replace(/～|（.*?）/g, "").split("／")[0]) ||
+      g.meaning.includes(query)
+  ).slice(0, 4);
+
+  let autoHira = vocabMatches[0]?.reading || "";
+  if (!autoHira) {
+    try {
+      const res = await fetch("/api/furigana", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: query })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        autoHira = (data.lines?.[0] || []).map((t) => t.hira).join("");
+      }
+    } catch {
+      autoHira = "";
+    }
+  }
+  readingEl.textContent = autoHira && autoHira !== query ? `读音：${autoHira}` : "点击右侧朗读按钮收听发音";
+
+  let html = "";
+  if (vocabMatches.length) {
+    html += `<div class="muted"><strong>命中内置词库（${vocabMatches.length}）</strong></div>`;
+    vocabMatches.forEach((v) => {
+      const starred = state.starredVocab.includes(v.id);
+      html += `
+        <div class="card" style="padding:13px 15px;box-shadow:none;border-radius:16px;">
+          <div class="row-gap" style="justify-content:space-between;">
+            <div>
+              <strong>${escapeHtml(v.word)}</strong>
+              <span class="muted"> [${escapeHtml(v.reading)}] ${escapeHtml(v.accent || "")}</span>
+            </div>
+            <span class="pill ${v.level.toLowerCase()}">${v.level}</span>
+          </div>
+          <div style="margin:6px 0;font-weight:600;">${escapeHtml(v.meaning)}</div>
+          <div class="muted" style="font-size:12.5px;">${escapeHtml(v.nuance || "")}</div>
+          <div class="row-gap mt-12">
+            <button class="btn-tts-sm" data-speak="${escapeHtml(v.word)}">🔊 词</button>
+            ${v.example ? `<button class="btn-tts-sm" data-speak="${escapeHtml(stripRuby(v.example))}">🔊 例句</button>` : ""}
+            <button class="btn-ghost-sm" data-star-vocab="${v.id}">${starred ? "★ 已在生词本" : "☆ 收藏"}</button>
+          </div>
+        </div>
+      `;
+    });
+  }
+
+  if (grammarMatches.length) {
+    html += `<div class="muted"><strong>相关语法（${grammarMatches.length}）</strong></div>`;
+    grammarMatches.forEach((g) => {
+      html += `
+        <div class="card" style="padding:13px 15px;box-shadow:none;border-radius:16px;">
+          <div class="row-gap" style="justify-content:space-between;">
+            <strong>${escapeHtml(g.pattern)}</strong>
+            <span class="pill ${g.level.toLowerCase()}">${g.level}</span>
+          </div>
+          <div class="muted" style="font-size:12px;margin-top:3px;">接续：${escapeHtml(g.connection)}</div>
+          <div style="margin-top:5px;font-weight:600;">${escapeHtml(g.meaning)}</div>
+        </div>
+      `;
+    });
+  }
+
+  if (!vocabMatches.length && !grammarMatches.length) {
+    html += `<div class="muted">当前内置 N2/N1 词库未收录「${escapeHtml(query)}」。你可以直接将它收入生词本进入 SRS 复习：</div>`;
+  }
+
+  html += `
+    <div class="card" style="padding:13px 15px;box-shadow:none;background:var(--stage-bg);border-radius:16px;">
+      <div style="font-size:13px;font-weight:700;margin-bottom:8px;">快速收入生词本（自动加入 SRS）</div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <input id="quick-add-reading" class="input-pill" placeholder="假名读音" value="${escapeHtml(autoHira)}" />
+        <input id="quick-add-meaning" class="input-pill" placeholder="中文释义（如：采取措施）" />
+        <button id="btn-quick-add-word" class="btn primary full">＋ 加入我的生词本</button>
+      </div>
+    </div>
+  `;
+
+  bodyEl.innerHTML = html;
+
+  bodyEl.querySelectorAll("[data-speak]").forEach((btn) => {
+    btn.addEventListener("click", () => speakText(btn.dataset.speak));
+  });
+  bodyEl.querySelectorAll("[data-star-vocab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      toggleStarVocab(btn.dataset.starVocab);
+      openLookup(query);
+    });
+  });
+  const addBtn = document.getElementById("btn-quick-add-word");
+  if (addBtn) {
+    addBtn.addEventListener("click", () => {
+      const reading = document.getElementById("quick-add-reading").value.trim() || query;
+      const meaning = document.getElementById("quick-add-meaning").value.trim() || "（待补充释义）";
+      addCustomWord(query, reading, meaning);
+      openLookup(query);
+    });
+  }
+}
+
+function addCustomWord(word, reading, meaning) {
+  const cleanWord = String(word || "").trim();
+  if (!cleanWord) return null;
+  const newWord = {
+    id: `v-custom-${Date.now()}`,
+    level: state.levelFilter === "N2" ? "N2" : "N1",
+    word: cleanWord,
+    reading: (reading || "").trim() || cleanWord,
+    accent: "",
+    pos: "生词本",
+    meaning: (meaning || "").trim() || "（待补充释义）",
+    nuance: "随手速记加入的生词。",
+    example: `${cleanWord}を{文脈|ぶんみゃく}の{中|なか}で{覚|おぼ}える。`,
+    exampleCn: "在语境中记住这个词。",
+    custom: true
+  };
+  state.customVocab.unshift(newWord);
+  if (!state.starredVocab.includes(newWord.id)) state.starredVocab.unshift(newWord.id);
+  persistState(state);
+  updateBadges();
+  sfx("success");
+  toast(`已将「${cleanWord}」收入生词本并加入 SRS`);
+  return newWord;
+}
+
+function toggleStarVocab(id) {
+  const idx = state.starredVocab.indexOf(id);
+  if (idx >= 0) {
+    state.starredVocab.splice(idx, 1);
+    sfx("tap");
+    toast("已移出生词本");
+  } else {
+    state.starredVocab.unshift(id);
+    sfx("success");
+    toast("已收藏至生词本");
+  }
+  persistState(state);
+  updateBadges();
+}
+
+// ===== View 1: Dashboard (Frost Bento Hero + 3D Knowledge Sphere + 3D Folders + Multi-Theme Heatmap) =====
+function buildHeatmapCols() {
+  const cols = [];
+  const today = new Date();
+  let total84 = 0;
+  let activeDays = 0;
+  for (let w = 11; w >= 0; w--) {
+    const col = [];
+    for (let d = 6; d >= 0; d--) {
+      const dt = new Date(today);
+      dt.setDate(today.getDate() - (w * 7 + d));
+      const k = todayKey(dt);
+      const log = state.dailyLog[k] || {};
+      const cnt = (log.vocab || 0) + (log.grammar || 0) + (log.quiz || 0) + (log.listen || 0) + (log.reading || 0);
+      total84 += cnt;
+      if (cnt > 0) activeDays++;
+      const lv = cnt === 0 ? 0 : cnt < 6 ? 1 : cnt < 16 ? 2 : cnt < 32 ? 3 : 4;
+      col.push({ key: k, cnt, lv });
+    }
+    cols.push(col);
+  }
+  return { cols, total84, activeDays };
+}
+
+function renderDashboard() {
+  const vocabList = filteredByLevel(allVocab());
+  const grammarList = filteredByLevel(GRAMMAR_DATA);
+  const vQueue = getVocabDailyQueue();
+  const gQueue = getGrammarDailyQueue();
+  const dueVocab = vQueue.queue.length;
+  const dueGrammar = gQueue.queue.length;
+  const masteredVocab = vocabList.filter((v) => (state.srsVocab[v.id]?.reps || 0) >= 2).length;
+  const masteredGrammar = grammarList.filter((g) => (state.srsGrammar[g.id]?.reps || 0) >= 2).length;
+  const studiedVocab = vocabList.filter((v) => !!state.srsVocab[v.id]).length;
+
+  const today = state.dailyLog[todayKey()] || {};
+  const todayTotal = (today.vocab || 0) + (today.grammar || 0) + (today.quiz || 0) + (today.listen || 0) + (today.reading || 0);
+
+  const quizResults = Object.values(state.quizHistory || {});
+  const quizCorrect = quizResults.filter((r) => r.correct).length;
+  const quizPct = quizResults.length ? Math.round((quizCorrect / quizResults.length) * 100) : 0;
+
+  const vocabTarget = Math.min(vocabList.length, 300);
+  const vocabScore = Math.min(100, Math.round((masteredVocab / Math.max(1, vocabTarget)) * 100) + (studiedVocab ? 5 : 0));
+  const grammarScore = Math.min(100, Math.round((masteredGrammar / Math.max(1, grammarList.length)) * 100) + (quizPct ? Math.round(quizPct * 0.3) : 0));
+  const listenDone = Object.keys(state.listenCompleted || {}).length;
+  const listenScore = Math.min(100, Math.round((listenDone / Math.max(1, LISTENING_DATA.length)) * 100));
+  const readDone = Object.keys(state.readingCompleted || {}).length;
+  const readScore = Math.min(100, Math.round((readDone / Math.max(1, READING_DATA.length)) * 100));
+
+  const n2Count = allVocab().filter((v) => v.level === "N2").length;
+  const n1Count = allVocab().filter((v) => v.level === "N1").length;
+  const { cols, total84, activeDays } = buildHeatmapCols();
+  const hmTheme = state.heatmapTheme || "indigo";
+  const quotaVal = (state.dailyNewVocabLimit ?? 20) >= 9999 ? 60 : Math.min(60, Math.max(10, state.dailyNewVocabLimit ?? 20));
+  const levelLabel = state.levelFilter === "ALL" ? "JLPT N2 / N1 全域备考舱" : `JLPT ${state.levelFilter} 专项冲刺舱`;
+
+  return `
+    <section class="hero-bento">
+      <div class="frost-hero" data-tilt="3.5">
+        <div>
+          <div class="hero-kicker">
+            <span>●</span>
+            <span>${levelLabel}</span>
+          </div>
+          <h1 class="hero-heading shiny-text">今日冲刺 · ${dueVocab + dueGrammar} 项待学</h1>
+          <p class="hero-sub">
+            内置 N2 ${n2Count.toLocaleString()} 词、N1 ${n1Count.toLocaleString()} 词与 ${GRAMMAR_DATA.length} 条高频语法。按艾宾浩斯遗忘曲线调度，拖动右侧知识球探索掌握分布。
+          </p>
+          <div class="row-gap">
+            <button class="btn-dune" data-jump="${dueVocab > 0 ? "vocab" : "grammar"}">
+              <span>开始今日冲刺</span>
+              <span>→</span>
+            </button>
+            <button class="btn" id="btn-dash-browse-vocab">浏览 ${vocabList.length.toLocaleString()} 词库</button>
+          </div>
+        </div>
+
+        <div class="sphere-box" title="拖动或悬停旋转 3D 日语知识球">
+          <canvas id="knowledge-sphere" class="sphere-canvas" width="220" height="220"></canvas>
+          <div class="sphere-legend">
+            <span><i class="sphere-dot" style="background:var(--good)"></i>已掌握</span>
+            <span><i class="sphere-dot" style="background:var(--n2)"></i>N2</span>
+            <span><i class="sphere-dot" style="background:var(--n1)"></i>N1</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="control-bento">
+        <div class="kpi-mini-grid">
+          <div class="kpi-cell">
+            <div class="kpi-label">今日待学词</div>
+            <div class="kpi-val tabular" style="color:var(--accent);">${dueVocab}</div>
+            <div class="kpi-sub">到期 ${vQueue.reviewDue.length} + 新词 ${vQueue.newQueue.length}</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label">今日待学语法</div>
+            <div class="kpi-val tabular" style="color:var(--n1);">${dueGrammar}</div>
+            <div class="kpi-sub">已掌握 ${masteredGrammar} / ${grammarList.length}</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label">今日完成量</div>
+            <div class="kpi-val tabular" style="color:var(--good);">${todayTotal}</div>
+            <div class="kpi-sub">近 12 周累计 ${total84} 次</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label">刷题正确率</div>
+            <div class="kpi-val tabular">${quizResults.length ? `${quizPct}%` : "—"}</div>
+            <div class="kpi-sub">错题本 ${state.wrongQuizIds.length} 题</div>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <div class="scrub-slider" data-scrub="dailyNewVocabLimit" data-min="10" data-max="60" data-step="5" data-value="${quotaVal}" data-format="quota" data-suffix=" 词/天" title="左右拖动设定每日新词上限">
+            <div class="scrub-fill"></div>
+            <span class="scrub-label">每日新词上限</span>
+            <span class="scrub-val" data-scrub-val>${quotaVal >= 60 ? "不限" : `${quotaVal} 词/天`}</span>
+          </div>
+          <div class="scrub-slider" data-scrub="sfxVolume" data-min="0" data-max="1" data-step="0.05" data-value="${state.sfxVolume ?? 0.35}" data-format="pct" title="左右拖动调节触感微音效">
+            <div class="scrub-fill"></div>
+            <span class="scrub-label">触感微音效</span>
+            <span class="scrub-val" data-scrub-val>${Math.round((state.sfxVolume ?? 0.35) * 100)}%</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3D Folder Open Interaction Deck -->
+    <section class="folder-grid" aria-label="四大核心训练舱">
+      <button class="folder-card" data-jump="vocab">
+        <div class="folder-back">
+          <div class="folder-tab"></div>
+          <div class="folder-sheet s2"></div>
+          <div class="folder-sheet s1">到期 ${vQueue.reviewDue.length} · 新词 ${vQueue.newQueue.length} · 总库 ${vocabList.length.toLocaleString()}</div>
+          <div class="folder-front">
+            <div class="folder-top">
+              <span class="folder-title">背单词 SRS</span>
+              <span class="pill n2">${dueVocab} 待学</span>
+            </div>
+            <div class="folder-desc">3D 堆叠卡片 + 艾宾浩斯遗忘曲线与全词库总览</div>
+          </div>
+        </div>
+      </button>
+
+      <button class="folder-card" data-jump="grammar">
+        <div class="folder-back">
+          <div class="folder-tab"></div>
+          <div class="folder-sheet s2"></div>
+          <div class="folder-sheet s1">N2 40 条 · N1 40 条 · 倒推与刷题</div>
+          <div class="folder-front">
+            <div class="folder-top">
+              <span class="folder-title">语法与刷题</span>
+              <span class="pill n1">${grammarList.length} 条</span>
+            </div>
+            <div class="folder-desc">折纸质感辨析卡片、易混语法图鉴与专项真题</div>
+          </div>
+        </div>
+      </button>
+
+      <button class="folder-card" data-jump="listening">
+        <div class="folder-back">
+          <div class="folder-tab"></div>
+          <div class="folder-sheet s2"></div>
+          <div class="folder-sheet s1">Nanami / Keita · OTP 听写格 · LRC 导入</div>
+          <div class="folder-front">
+            <div class="folder-top">
+              <span class="folder-title">精听与听抄</span>
+              <span class="pill warn">${LISTENING_DATA.length} 篇</span>
+            </div>
+            <div class="folder-desc">单句循环、字符格听写、麦克风跟读与本地音频</div>
+          </div>
+        </div>
+      </button>
+
+      <button class="folder-card" data-jump="reading">
+        <div class="folder-back">
+          <div class="folder-tab"></div>
+          <div class="folder-sheet s2"></div>
+          <div class="folder-sheet s1">长难句主干拆解 · pykakasi 实时标假名</div>
+          <div class="folder-front">
+            <div class="folder-top">
+              <span class="folder-title">阅读与划词</span>
+              <span class="pill good">${READING_DATA.length} 篇</span>
+            </div>
+            <div class="folder-desc">点击任意汉字直查 7,000+ 词库并朗读</div>
+          </div>
+        </div>
+      </button>
+    </section>
+
+    <section class="dash-grid">
+      <!-- Contributions Graph with Color Theme Selector -->
+      <div class="card">
+        <div class="card-title">
+          <span>近 12 周学习热力图 <span class="muted" style="font-weight:500;">· 活跃 ${activeDays} 天</span></span>
+          <div class="heatmap-palette-dots" role="group" aria-label="热力图配色">
+            ${["indigo", "matcha", "sakura", "amber"]
+              .map((t) => `<button class="hm-swatch ${hmTheme === t ? "active" : ""}" data-hm="${t}" title="切换热力图主题：${t}"></button>`)
+              .join("")}
+          </div>
+        </div>
+        <div class="heatmap-wrap" data-hm-theme="${hmTheme}">
+          <div class="heatmap-grid">
+            ${cols
+              .map(
+                (col) => `<div class="hm-col">${col
+                  .map((c) => `<div class="hm-cell ${c.lv ? `l${c.lv}` : ""}" title="${c.key}：学习 ${c.cnt} 项"></div>`)
+                  .join("")}</div>`
+              )
+              .join("")}
+          </div>
+          <div class="row-gap" style="justify-content:space-between;">
+            <span class="muted" style="font-size:12px;">每次背词、刷题、精听与阅读都会自动点亮当日方块</span>
+            <span class="muted" style="font-size:12px;">少 ▢ ▣ ■ 多</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Texture Progress Bars + Backup -->
+      <div class="card" style="display:flex;flex-direction:column;justify-content:space-between;gap:16px;">
+        <div>
+          <h2 class="card-title">JLPT 四维能力进度</h2>
+          <div class="skill-bars">
+            <div class="skill-row"><span>词汇</span><div class="bar-track"><div class="bar-fill" style="width:${vocabScore}%;--bar-color:var(--n2);"></div></div><strong class="tabular">${vocabScore}%</strong></div>
+            <div class="skill-row"><span>文法</span><div class="bar-track"><div class="bar-fill" style="width:${grammarScore}%;--bar-color:var(--n1);"></div></div><strong class="tabular">${grammarScore}%</strong></div>
+            <div class="skill-row"><span>读解</span><div class="bar-track"><div class="bar-fill" style="width:${readScore}%;--bar-color:var(--good);"></div></div><strong class="tabular">${readScore}%</strong></div>
+            <div class="skill-row"><span>听解</span><div class="bar-track"><div class="bar-fill" style="width:${listenScore}%;--bar-color:var(--warn);"></div></div><strong class="tabular">${listenScore}%</strong></div>
+          </div>
+        </div>
+
+        <div style="padding-top:12px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span class="muted" style="font-size:12px;">已自动落盘 <code>data/user_state.json</code></span>
+          <div class="row-gap">
+            <button class="btn soft" id="btn-export-json" style="padding:5px 12px;font-size:12px;">导出备份</button>
+            <label class="btn soft" style="cursor:pointer;padding:5px 12px;font-size:12px;">
+              恢复备份
+              <input type="file" id="input-import-json" accept=".json" class="hidden" />
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+  `;
+}
+
+// ===== View 2: Vocab SRS (3D Card Swap + Tilt + Soft Aurora) + Catalog Browser =====
+function renderStudyStyleControlsHtml() {
+  const scale = resolveStudyFontScale(state?.studyFontScale);
+  const bold = !!state?.studyBold;
+  return `
+    <div class="study-style-controls">
+      <div class="scrub-slider study-font-slider" data-scrub="studyFontScale" data-min="${STUDY_FONT_SCALE_MIN}" data-max="${STUDY_FONT_SCALE_MAX}" data-step="5" data-value="${scale}" data-suffix="%" title="左右拖动调节卡片正面大字字号（${STUDY_FONT_SCALE_MIN}%–${STUDY_FONT_SCALE_MAX}%）">
+        <div class="scrub-fill"></div>
+        <span class="scrub-label">字号</span>
+        <span class="scrub-val" data-scrub-val>${scale}%</span>
+      </div>
+      <label class="study-bold-toggle ${bold ? "active" : ""}" title="加粗卡片正面大字与主释义">
+        <input type="checkbox" data-study-bold ${bold ? "checked" : ""} />
+        <span>粗体</span>
+      </label>
+    </div>
+  `;
+}
+
+function pickCurrentVocabCard() {
+  const info = getVocabDailyQueue();
+  const activePool = ui.vocabPracticeAll
+    ? reorderWithDeferred(getVocabPoolByFilters(), ui.vocabDeferredIds)
+    : info.queue;
+  if (!activePool.length) return { card: null, upcoming: [], ...info };
+  let idx = activePool.findIndex((v) => v.id === ui.vocabCardId);
+  if (idx === -1) {
+    idx = 0;
+    ui.vocabCardId = activePool[0].id;
+    ui.vocabFlipped = false;
+  }
+  const card = activePool[idx];
+  const upcoming = [activePool[idx + 1], activePool[idx + 2]].filter(Boolean);
+  return { card, upcoming, ...info };
+}
+
+function getVocabMastery(id) {
+  const s = state.srsVocab[id];
+  if (!s) return { key: "new", label: "未学", cls: "neutral" };
+  if ((s.reps || 0) >= 2) return { key: "mastered", label: "已掌握", cls: "good" };
+  return { key: "learning", label: "学习中", cls: "warn" };
+}
+
+function renderVocabBrowseHtml() {
+  const PAGE_SIZE = 50;
+  let list = getVocabPoolByFilters();
+  const q = ui.vocabBrowseQuery.trim().toLowerCase();
+  if (q) {
+    list = list.filter(
+      (v) =>
+        v.word.includes(q) ||
+        v.reading.includes(q) ||
+        (v.meaning && v.meaning.toLowerCase().includes(q))
+    );
+  }
+  if (ui.vocabBrowseStatus === "starred") {
+    const starSet = new Set(state.starredVocab);
+    list = list.filter((v) => starSet.has(v.id));
+  } else if (ui.vocabBrowseStatus !== "ALL") {
+    list = list.filter((v) => getVocabMastery(v.id).key === ui.vocabBrowseStatus);
+  }
+
+  const totalMatches = list.length;
+  const totalPages = Math.max(1, Math.ceil(totalMatches / PAGE_SIZE));
+  if (ui.vocabBrowsePage > totalPages) ui.vocabBrowsePage = totalPages;
+  if (ui.vocabBrowsePage < 1) ui.vocabBrowsePage = 1;
+  const start = (ui.vocabBrowsePage - 1) * PAGE_SIZE;
+  const pageItems = list.slice(start, start + PAGE_SIZE);
+
+  return `
+    <div class="filter-bar">
+      <input id="vocab-browse-search" class="filter-input" type="search" placeholder="搜索汉字、假名读音或中文释义（共 ${allVocab().length.toLocaleString()} 词）…" value="${escapeHtml(ui.vocabBrowseQuery)}" />
+      <select id="vocab-freq-select" class="select-sm" style="width:auto;">
+        ${[
+          ["ALL", "全部词频"],
+          ["精讲", "★ 高频精讲"],
+          ["高频", "高频词"],
+          ["中频", "中频词"],
+          ["低频", "低频词"]
+        ]
+          .map(([k, lbl]) => `<option value="${k}" ${ui.vocabFreqFilter === k ? "selected" : ""}>${lbl}</option>`)
+          .join("")}
+      </select>
+      <select id="vocab-status-select" class="select-sm" style="width:auto;">
+        ${[
+          ["ALL", "全部状态"],
+          ["new", "未学"],
+          ["learning", "学习中"],
+          ["mastered", "已掌握"],
+          ["starred", "已收藏生词"]
+        ]
+          .map(([k, lbl]) => `<option value="${k}" ${ui.vocabBrowseStatus === k ? "selected" : ""}>${lbl}</option>`)
+          .join("")}
+      </select>
+    </div>
+
+    <div class="row-gap" style="justify-content:space-between;margin-bottom:10px;">
+      <span class="muted">命中 <strong class="tabular">${totalMatches.toLocaleString()}</strong> 词 · 第 ${ui.vocabBrowsePage} / ${totalPages} 页</span>
+      <span class="muted" style="font-size:12px;">开源词库：5mdld/anki-jlpt-decks (CC BY-NC 4.0)</span>
+    </div>
+
+    <div class="vocab-table">
+      ${
+        !pageItems.length
+          ? `<div class="card" style="text-align:center;padding:38px;">没有符合筛选条件的词条。</div>`
+          : pageItems
+              .map((v) => {
+                const m = getVocabMastery(v.id);
+                const starred = state.starredVocab.includes(v.id);
+                return `
+                  <div class="vocab-row">
+                    <div>
+                      <div class="row-gap" style="gap:6px;">
+                        <span class="vocab-row-word">${escapeHtml(v.word)}</span>
+                        <span class="pill ${v.level.toLowerCase()}">${v.level}</span>
+                        ${v.featured ? `<span class="pill featured">★ 精讲</span>` : v.freq ? `<span class="pill freq">${escapeHtml(v.freq)}</span>` : ""}
+                      </div>
+                      <div class="vocab-row-read">${escapeHtml(v.reading)} ${escapeHtml(v.accent || "")} ${v.pos ? `· ${escapeHtml(v.pos)}` : ""}</div>
+                    </div>
+                    <div>
+                      <div class="vocab-row-mean">${escapeHtml(v.meaning)}</div>
+                      ${v.example ? `<div class="vocab-row-ex">${renderRuby(v.example, false)}</div>` : ""}
+                    </div>
+                    <div class="row-gap">
+                      <span class="pill ${m.cls}">${m.label}</span>
+                      <button class="btn-tts-sm" data-speak="${escapeHtml(v.word)}" title="朗读">🔊</button>
+                      <button class="btn-ghost-sm" data-bstar="${v.id}">${starred ? "★" : "☆"}</button>
+                      <button class="btn-ghost-sm" data-study-card="${v.id}">刷卡</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")
+      }
+    </div>
+
+    <div class="pager">
+      <button class="btn" id="btn-vb-prev" ${ui.vocabBrowsePage <= 1 ? "disabled" : ""}>← 上一页</button>
+      <span class="muted tabular">第 ${ui.vocabBrowsePage} / ${totalPages} 页（每页 ${PAGE_SIZE} 词）</span>
+      <button class="btn" id="btn-vb-next" ${ui.vocabBrowsePage >= totalPages ? "disabled" : ""}>下一页 →</button>
+    </div>
+  `;
+}
+
+function renderVocab() {
+  const totalInLevel = filteredByLevel(allVocab()).length;
+  const studiedCount = getStudiedChallengeVocab().length;
+  const subtabs = `
+    <div class="row-gap subtabs-header" style="justify-content:space-between;margin-bottom:14px;">
+      <div class="subtabs" style="margin-bottom:0;">
+        <button class="subtab ${ui.vocabTab === "srs" ? "active" : ""}" data-vtab="srs">艾宾浩斯 SRS 刷卡</button>
+        <button class="subtab ${ui.vocabTab === "challenge" ? "active" : ""}" data-vtab="challenge">选择题挑战${studiedCount ? ` (${studiedCount})` : ""}</button>
+        <button class="subtab ${ui.vocabTab === "browse" ? "active" : ""}" data-vtab="browse">词库总览 (${totalInLevel.toLocaleString()} 词)</button>
+      </div>
+      <div class="row-gap desktop-keybar">
+        ${
+          ui.vocabTab === "challenge"
+            ? `<span class="muted" style="font-size:12px;"><kbd>${escapeHtml(kLabel("rate1"))}</kbd>-<kbd>${escapeHtml(kLabel("rate4"))}</kbd> 选答案 <kbd>${escapeHtml(kLabel("flip"))}</kbd> 下一题</span>`
+            : `<span class="muted" style="font-size:12px;"><kbd>${escapeHtml(kLabel("flip"))}</kbd>翻卡 <kbd>${escapeHtml(kLabel("rate1"))}-${escapeHtml(kLabel("rate4"))}</kbd>评分 <kbd>${escapeHtml(kLabel("skip"))}</kbd>跳过</span>`
+        }
+        <button class="btn soft" data-open-keybinds="1" style="padding:5px 12px;font-size:12px;">⌨ 自定义按键</button>
+      </div>
+    </div>
+  `;
+
+  if (ui.vocabTab === "challenge") {
+    return subtabs + renderVocabChallenge();
+  }
+
+  if (ui.vocabTab === "browse") {
+    return subtabs + renderVocabBrowseHtml();
+  }
+
+  const { card, upcoming, reviewDue, newQueue, totalPool, unseenTotal } = pickCurrentVocabCard();
+  if (!card) {
+    return `
+      ${subtabs}
+      <div class="srs-stage">
+        <div class="card" style="text-align:center;padding:48px 24px;">
+          <div style="font-size:38px;margin-bottom:8px;">✦</div>
+          <h2 class="shiny-text" style="margin:0 0 8px;font-size:24px;">今日词汇计划已全部达成</h2>
+          <p class="muted">当前筛选词库共 ${totalPool.toLocaleString()} 词，还有 ${unseenTotal.toLocaleString()} 个新词待解锁。</p>
+          <div class="row-gap" style="justify-content:center;margin-top:18px;">
+            ${unseenTotal > 0 ? `<button class="btn-dune" id="btn-vocab-add-more">＋ 再加学 10 个新词</button>` : ""}
+            <button class="btn" id="btn-vocab-practice-all">自由浏览复习已学词</button>
+            <button class="btn soft" data-jump="grammar">去复习 80 条语法 →</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const srs = state.srsVocab[card.id];
+  const starred = state.starredVocab.includes(card.id);
+  const noteVal = state.notes[card.id] || "";
+
+  return `
+    ${subtabs}
+    <div class="srs-stage">
+      <div class="stage-toolbar study-compact-bar">
+        <div class="row-gap study-meta-row">
+          <span class="pill ${card.level.toLowerCase()}">${card.level}</span>
+          ${card.featured ? `<span class="pill featured desktop-only-pill">★ 高频精讲</span>` : card.freq ? `<span class="pill freq desktop-only-pill">${escapeHtml(card.freq)}</span>` : ""}
+          <span class="muted tabular study-count-text">到期 <strong>${reviewDue.length}</strong> · 新词 <strong>${newQueue.length}</strong></span>
+        </div>
+        <div class="row-gap study-action-row">
+          <div class="study-gear-panel ${ui.vocabOptsOpen ? "open" : ""}" id="vocab-opts-panel">
+            <select id="vocab-freq-select" class="select-sm" style="width:auto;" title="按词频筛选">
+              ${[
+                ["ALL", "全部词频"],
+                ["精讲", "★ 高频精讲"],
+                ["高频", "高频词"],
+                ["中频", "中频词"],
+                ["低频", "低频词"]
+              ]
+                .map(([k, lbl]) => `<option value="${k}" ${ui.vocabFreqFilter === k ? "selected" : ""}>${lbl}</option>`)
+                .join("")}
+            </select>
+            <select id="vocab-limit-select" class="select-sm" style="width:auto;" title="每日新词上限">
+              ${[10, 20, 30, 50, 9999]
+                .map((n) => `<option value="${n}" ${(state.dailyNewVocabLimit ?? 20) === n ? "selected" : ""}>${n >= 9999 ? "新词不限" : `每日 ${n} 新词`}</option>`)
+                .join("")}
+            </select>
+            ${renderStudyStyleControlsHtml()}
+          </div>
+          <div class="study-primary-btns">
+            <button class="btn-tts-sm" id="btn-fc-speak-word">🔊 词<span class="kb-hint"> (${escapeHtml(kLabel("speakWord"))})</span></button>
+            ${card.example ? `<button class="btn-tts-sm" id="btn-fc-speak-ex">🔊 例句<span class="kb-hint"> (${escapeHtml(kLabel("speakExample"))})</span></button>` : ""}
+            <button class="btn-tts-sm" id="btn-fc-star">${starred ? "★ 已收藏" : "☆ 收藏"}<span class="kb-hint"> (${escapeHtml(kLabel("star"))})</span></button>
+            <button class="btn-tts-sm study-gear-btn ${ui.vocabOptsOpen ? "active" : ""}" id="btn-vocab-opts" title="词频与每日新词设置" aria-label="学习选项">⚙</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Crisp Static Card Deck (no 3D tilt/transform on text) -->
+      <div class="card-swap-deck">
+        ${
+          upcoming[1]
+            ? `<div class="deck-ghost g2"><span class="pill neutral">${upcoming[1].level}</span><span class="muted">${escapeHtml(upcoming[1].word)}</span></div>`
+            : ""
+        }
+        ${
+          upcoming[0]
+            ? `<div class="deck-ghost g1"><span class="pill ${upcoming[0].level.toLowerCase()}">${upcoming[0].level}</span><span class="muted">下一张 · ${escapeHtml(upcoming[0].word)}</span></div>`
+            : ""
+        }
+
+        <div class="flashcard card-enter ${ui.vocabFlipped ? "is-back" : "is-front"}" id="active-vocab-card">
+          <div class="swipe-pill" aria-hidden="true"></div>
+          <div class="fc-meta">
+            <span class="pill neutral">${escapeHtml(card.pos || "词汇")}</span>
+            <span class="muted tabular">${srs ? `已复习 ${srs.reps} 次 · 难度 ${srs.ease}` : "新词 · 首次学习"}</span>
+          </div>
+
+          <div class="fc-front">
+            <div class="fc-word">${escapeHtml(card.word)}</div>
+            ${
+              ui.vocabFlipped
+                ? `<div class="fc-reading">${escapeHtml(card.reading)}${card.accent ? `<span class="fc-accent">${escapeHtml(card.accent)}</span>` : ""}</div>`
+                : `<div class="fc-pos desktop-hint">按 <kbd>${escapeHtml(kLabel("flip"))}</kbd> 翻开释义，或按 <kbd>${escapeHtml(kLabel("skip"))}</kbd> 跳过移至队尾</div>
+                   <div class="fc-pos mobile-gesture-hint">↑ 上滑显示答案 · ↓ 下滑跳过</div>`
+            }
+          </div>
+
+          ${
+            ui.vocabFlipped
+              ? `
+              <div class="fc-back">
+                <div class="fc-meaning">${escapeHtml(card.meaning)}</div>
+                ${card.nuance ? `<div class="fc-nuance"><strong>考点与说明：</strong>${escapeHtml(card.nuance)}</div>` : ""}
+                ${
+                  card.example
+                    ? `<div class="fc-example">
+                        <div class="fc-example-jp">${renderRuby(card.example, true)}</div>
+                        ${card.exampleCn ? `<div class="fc-example-cn">${escapeHtml(card.exampleCn)}</div>` : ""}
+                      </div>`
+                    : ""
+                }
+                <div>
+                  <label class="mini-label" for="fc-note">个人记忆笔记（自动保存）</label>
+                  <textarea id="fc-note" class="note-input" placeholder="写下你的联想词、易错提示或助记口诀…">${escapeHtml(noteVal)}</textarea>
+                </div>
+              </div>
+            `
+              : `<div class="row-gap srs-front-dock" style="justify-content:center;margin-top:8px;">
+                  <button class="btn-dune" id="btn-fc-flip">显示答案<span class="kb-hint"> (${escapeHtml(kLabel("flip"))})</span></button>
+                  <button class="btn soft" id="btn-fc-skip-front">跳过<span class="kb-hint"> (${escapeHtml(kLabel("skip"))})</span></button>
+                </div>`
+          }
+        </div>
+      </div>
+
+      ${
+        ui.vocabFlipped
+          ? `
+          <div class="srs-actions srs-sticky-dock">
+            <button class="rate-btn r1" data-rate="1"><strong><span class="key-pill">${escapeHtml(kLabel("rate1"))}</span>生疏</strong><span>${previewIntervalLabel(srs, 1)}</span></button>
+            <button class="rate-btn r2" data-rate="2"><strong><span class="key-pill">${escapeHtml(kLabel("rate2"))}</span>模糊</strong><span>${previewIntervalLabel(srs, 2)}</span></button>
+            <button class="rate-btn r3" data-rate="3"><strong><span class="key-pill">${escapeHtml(kLabel("rate3"))}</span>熟悉</strong><span>${previewIntervalLabel(srs, 3)}</span></button>
+            <button class="rate-btn r4" data-rate="4"><strong><span class="key-pill">${escapeHtml(kLabel("rate4"))}</span>秒杀</strong><span>${previewIntervalLabel(srs, 4)}</span></button>
+            <button class="rate-btn rskip" id="btn-fc-skip"><strong><span class="key-pill">${escapeHtml(kLabel("skip"))}</span>跳过</strong><span>移至本轮队尾</span></button>
+          </div>
+        `
+          : ""
+      }
+    </div>
+  `;
+}
+
+function challengeDirButtonsHtml() {
+  return [
+    ["mix", "混合"],
+    ["jp2cn", "日 → 中"],
+    ["cn2jp", "中 → 日"]
+  ]
+    .map(
+      ([key, label]) =>
+        `<button class="btn ${ui.challengeDirection === key ? "active-toggle" : ""}" data-cdir="${key}">${label}</button>`
+    )
+    .join("");
+}
+
+function renderVocabChallenge() {
+  const studied = getStudiedChallengeVocab();
+  if (!studied.length) {
+    const scope = state.levelFilter === "ALL" ? "N2 / N1" : state.levelFilter;
+    return `
+      <div class="quiz-card challenge-card">
+        <div class="card challenge-empty">
+          <div class="challenge-empty-mark">✎</div>
+          <h2 class="shiny-text" style="margin:0 0 8px;font-size:22px;">还没有评过分的词</h2>
+          <p class="muted">先去「艾宾浩斯 SRS 刷卡」里刷几个 ${escapeHtml(scope)} 词并评分，评过分的词会自动出现在这里，供你四选一挑战。</p>
+          <div class="row-gap" style="justify-content:center;margin-top:16px;">
+            <button class="btn primary" data-ctab="srs">去 SRS 刷卡 →</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (!ui.challengeQueue.length) rebuildVocabChallenge();
+
+  const total = ui.challengeQueue.length;
+  if (ui.challengeIndex >= total) return renderVocabChallengeSummary(studied);
+
+  const q = ui.challengeQueue[ui.challengeIndex];
+  const entry = q.entry;
+  const selected = ui.challengeSelected;
+  const answered = selected !== null;
+  const isCorrect = answered && selected === q.answerIdx;
+  const isLast = ui.challengeIndex === total - 1;
+
+  const dirBtns = challengeDirButtonsHtml();
+
+  return `
+    <div class="quiz-card challenge-card">
+      <div class="stage-toolbar challenge-bar">
+        <div class="row-gap challenge-dir-group">${dirBtns}</div>
+        <div class="row-gap challenge-meta-row">
+          <span class="muted tabular challenge-progress">第 <strong>${ui.challengeIndex + 1}</strong> / ${total} 题 · 答对 <strong>${ui.challengeCorrectCount}</strong></span>
+          <button class="btn soft challenge-restart" id="btn-ch-restart" style="padding:5px 12px;font-size:12px;">↻ 换一轮</button>
+        </div>
+      </div>
+
+      <div class="card challenge-question">
+        <div class="row-gap challenge-qhead">
+          <div class="row-gap">
+            ${entry.level ? `<span class="pill ${entry.level.toLowerCase()}">${escapeHtml(entry.level)}</span>` : ""}
+            <span class="pill ${q.dir === "jp2cn" ? "freq" : "featured"}">${q.dir === "jp2cn" ? "日 → 中" : "中 → 日"}</span>
+            ${entry.pos ? `<span class="pill neutral">${escapeHtml(entry.pos)}</span>` : ""}
+          </div>
+          <span class="muted challenge-tip">选出正确的${q.dir === "jp2cn" ? "中文释义" : "日语原文"}</span>
+        </div>
+
+        <div class="challenge-prompt">
+          ${
+            q.dir === "jp2cn"
+              ? `<div class="challenge-kind">看日语原文，选中文释义</div>
+                 <div class="challenge-word">${escapeHtml(entry.word)}</div>`
+              : `<div class="challenge-kind">看中文释义，选日语原文</div>
+                 <div class="challenge-meaning">${escapeHtml(entry.meaning)}</div>`
+          }
+        </div>
+
+        <div class="quiz-options challenge-options">
+          ${q.options
+            .map((opt, idx) => {
+              let cls = "quiz-opt";
+              if (answered) {
+                if (idx === q.answerIdx) cls += " correct";
+                else if (idx === selected) cls += " wrong";
+              }
+              return `<button class="${cls}" data-copt="${idx}" ${answered ? "disabled" : ""}>
+                <span class="opt-num">${escapeHtml(kLabel(`rate${idx + 1}`))}</span>
+                <span class="ch-opt-text">${escapeHtml(opt)}</span>
+              </button>`;
+            })
+            .join("")}
+        </div>
+
+        ${
+          answered
+            ? `
+          <div class="explain-box challenge-feedback ${isCorrect ? "is-correct" : "is-wrong"}">
+            <div class="challenge-feedback-title">${isCorrect ? "✓ 回答正确！" : "✕ 答错了，已按「生疏」更新 SRS"}</div>
+            <div class="challenge-answer-detail">
+              <strong>${escapeHtml(entry.word)}</strong>
+              <span class="muted">${escapeHtml(entry.reading || "")}${entry.accent ? ` ${escapeHtml(entry.accent)}` : ""}</span>
+              <span class="challenge-answer-mean">${escapeHtml(entry.meaning)}</span>
+            </div>
+            <div class="row-gap mt-12">
+              <button class="btn primary" id="btn-ch-next">${isLast ? "查看本轮成绩 →" : `下一题<span class="kb-hint"> (${escapeHtml(kLabel("flip"))} / Enter)</span> →`}</button>
+              <button class="btn-tts-sm" id="btn-ch-speak" type="button">🔊 朗读</button>
+            </div>
+          </div>
+        `
+            : `
+          <div class="row-gap mt-12 challenge-hint-row">
+            <span class="muted challenge-key-hint">键盘按 <kbd>${escapeHtml(kLabel("rate1"))}</kbd>/<kbd>${escapeHtml(kLabel("rate2"))}</kbd>/<kbd>${escapeHtml(kLabel("rate3"))}</kbd>/<kbd>${escapeHtml(kLabel("rate4"))}</kbd> 直接作答</span>
+          </div>
+        `
+        }
+      </div>
+    </div>
+  `;
+}
+
+function renderVocabChallengeSummary(studied) {
+  const total = ui.challengeQueue.length;
+  const correct = ui.challengeCorrectCount;
+  const pct = total ? Math.round((correct / total) * 100) : 0;
+  const wrong = ui.challengeWrongEntries || [];
+  const scoreCls = pct >= 80 ? "good" : pct >= 60 ? "warn" : "neutral";
+  const headline =
+    pct >= 80
+      ? "太强了，回答得很稳！"
+      : pct >= 60
+        ? "不错，错词已经排进复习队列。"
+        : "错词已按「生疏」重新排队，多刷两轮就熟了。";
+
+  return `
+    <div class="quiz-card challenge-card">
+      <div class="stage-toolbar challenge-bar">
+        <div class="row-gap challenge-dir-group">${challengeDirButtonsHtml()}</div>
+        <div class="row-gap challenge-meta-row">
+          <span class="muted tabular challenge-progress">本轮共 ${total} 题 · 切换方向会开始新一轮</span>
+        </div>
+      </div>
+      <div class="card challenge-summary">
+        <div class="challenge-summary-mark">${pct >= 80 ? "✦" : "✎"}</div>
+        <h2 class="shiny-text">本轮挑战完成</h2>
+        <div class="challenge-score-row">
+          <span class="challenge-score-num tabular">${correct}</span>
+          <span class="muted">/ ${total} 题答对</span>
+          <span class="pill ${scoreCls}">正确率 ${pct}%</span>
+        </div>
+        <p class="muted challenge-summary-sub">${headline}</p>
+        ${
+          wrong.length
+            ? `<div class="challenge-wrong-list">
+                 <div class="mini-label">本轮错词（已按「生疏」更新 SRS，约 10 分钟后再次到期）</div>
+                 ${wrong
+                   .map(
+                     (w) => `<div class="challenge-wrong-row">
+                       <strong>${escapeHtml(w.word)}</strong>
+                       <span class="muted">${escapeHtml(w.reading || "")}</span>
+                       <span class="challenge-wrong-mean">${escapeHtml(w.meaning)}</span>
+                     </div>`
+                   )
+                   .join("")}
+               </div>`
+            : `<div class="challenge-perfect">全部答对，没有新增错词 🎉</div>`
+        }
+        <div class="row-gap challenge-summary-actions">
+          <button class="btn primary" id="btn-ch-again">再来一轮</button>
+          <button class="btn" id="btn-ch-to-srs">回到 SRS 刷卡</button>
+        </div>
+        <div class="muted challenge-summary-foot">当前可考词库：${studied.length} 个已刷过的词</div>
+      </div>
+    </div>
+  `;
+}
+
+function answerVocabChallenge(optIdx) {
+  const q = ui.challengeQueue[ui.challengeIndex];
+  if (!q || ui.challengeSelected !== null) return;
+  ui.challengeSelected = optIdx;
+  const correct = optIdx === q.answerIdx;
+  sfx(correct ? "success" : "wrong");
+  if (correct) {
+    ui.challengeCorrectCount += 1;
+  } else {
+    ui.challengeWrongEntries.push({
+      id: q.entry.id,
+      word: q.entry.word,
+      reading: q.entry.reading || "",
+      meaning: q.entry.meaning
+    });
+    // 答错按「生疏」更新 SRS（与背词卡评 1 一致）
+    state.srsVocab[q.entry.id] = computeNextSrs(state.srsVocab[q.entry.id], 1);
+    persistState(state);
+    updateBadges();
+  }
+  render();
+}
+
+function nextVocabChallenge() {
+  if (ui.challengeSelected === null) return;
+  sfx("tap");
+  ui.challengeIndex += 1;
+  ui.challengeSelected = null;
+  render();
+}
+
+function restartVocabChallenge() {
+  sfx("tap");
+  rebuildVocabChallenge();
+  render();
+}
+
+function skipCurrentVocab() {
+  const { card } = pickCurrentVocabCard();
+  if (!card) return;
+  const info = getVocabDailyQueue();
+  const pool = ui.vocabPracticeAll
+    ? reorderWithDeferred(getVocabPoolByFilters(), ui.vocabDeferredIds)
+    : info.queue;
+  if (pool.length <= 1) {
+    toast("当前队列仅剩这一张词卡");
+    return;
+  }
+  sfx("tap");
+  ui.vocabDeferredIds = ui.vocabDeferredIds.filter((id) => id !== card.id);
+  ui.vocabDeferredIds.push(card.id);
+  const reordered = ui.vocabPracticeAll
+    ? reorderWithDeferred(getVocabPoolByFilters(), ui.vocabDeferredIds)
+    : getVocabDailyQueue().queue;
+  ui.vocabCardId = reordered[0]?.id || null;
+  ui.vocabFlipped = false;
+  render();
+}
+
+function rateCurrentVocab(quality) {
+  if (vocabSwapTimer) {
+    clearTimeout(vocabSwapTimer);
+    vocabSwapTimer = null;
+  }
+  const { card } = pickCurrentVocabCard();
+  if (!card) return;
+  sfx(quality >= 3 ? "swap" : "tap");
+
+  const wasNew = !state.srsVocab[card.id];
+  state.srsVocab[card.id] = computeNextSrs(state.srsVocab[card.id], quality);
+  if (wasNew) markSeenNewToday("vocab", card.id);
+  ui.vocabDeferredIds = ui.vocabDeferredIds.filter((id) => id !== card.id);
+  logStudy("vocab", 1);
+  persistState(state);
+
+  const info = getVocabDailyQueue();
+  const activePool = ui.vocabPracticeAll
+    ? reorderWithDeferred(getVocabPoolByFilters(), ui.vocabDeferredIds)
+    : info.queue;
+  const idx = activePool.findIndex((v) => v.id === card.id);
+  const next = activePool[(idx + 1) % activePool.length] || activePool[0] || null;
+  const nextId = next ? next.id : null;
+
+  const commitNext = () => {
+    ui.vocabCardId = nextId;
+    ui.vocabFlipped = false;
+    updateBadges();
+    render();
+  };
+
+  const cardEl = document.getElementById("active-vocab-card");
+  if (cardEl) {
+    cardEl.classList.add("swapping-out");
+    vocabSwapTimer = setTimeout(() => {
+      vocabSwapTimer = null;
+      commitNext();
+    }, 120);
+  } else {
+    commitNext();
+  }
+}
+
+// ===== View 3: Grammar SRS (Folding Bill Paper Sheen) + 80 Reference + JLPT Quiz =====
+function pickCurrentGrammarCard() {
+  const info = getGrammarDailyQueue();
+  const activePool = info.queue;
+  if (!activePool.length) return { card: null, ...info };
+  let card = activePool.find((g) => g.id === ui.grammarCardId);
+  if (!card) {
+    card = activePool[0];
+    ui.grammarCardId = card.id;
+    ui.grammarFlipped = false;
+  }
+  return { card, ...info };
+}
+
+function rebuildQuizQueue() {
+  let pool = filteredByLevel(QUIZ_DATA);
+  if (ui.quizCategory === "WRONG") {
+    pool = QUIZ_DATA.filter((q) => state.wrongQuizIds.includes(q.id));
+  } else if (ui.quizCategory !== "ALL") {
+    pool = pool.filter((q) => q.category === ui.quizCategory);
+  }
+  ui.quizQueue = pool;
+  ui.quizIndex = 0;
+  ui.quizSelectedOpt = null;
+}
+
+function renderGrammar() {
+  const totalG = filteredByLevel(GRAMMAR_DATA).length;
+  const tabsHtml = `
+    <div class="row-gap subtabs-header" style="justify-content:space-between;margin-bottom:14px;">
+      <div class="subtabs" style="margin-bottom:0;">
+        <button class="subtab ${ui.grammarTab === "cards" ? "active" : ""}" data-gtab="cards">艾宾浩斯语法卡</button>
+        <button class="subtab ${ui.grammarTab === "list" ? "active" : ""}" data-gtab="list">易混语法图鉴 (${totalG} 条)</button>
+        <button class="subtab ${ui.grammarTab === "quiz" ? "active" : ""}" data-gtab="quiz">JLPT 专项刷题</button>
+      </div>
+      <div class="row-gap desktop-keybar">
+        <span class="muted" style="font-size:12px;"><kbd>${escapeHtml(kLabel("flip"))}</kbd>翻卡/下题 <kbd>${escapeHtml(kLabel("rate1"))}-${escapeHtml(kLabel("rate4"))}</kbd>评分/选项 <kbd>${escapeHtml(kLabel("skip"))}</kbd>跳过</span>
+        <button class="btn soft" data-open-keybinds="1" style="padding:5px 12px;font-size:12px;">⌨ 自定义按键</button>
+      </div>
+    </div>
+  `;
+
+  if (ui.grammarTab === "cards") {
+    const { card, reviewDue, newQueue, totalPool, unseenTotal } = pickCurrentGrammarCard();
+    if (!card) {
+      return `
+        ${tabsHtml}
+        <div class="srs-stage">
+          <div class="card" style="text-align:center;padding:46px 24px;">
+            <div style="font-size:38px;margin-bottom:8px;">✦</div>
+            <h2 style="margin:0 0 8px;">今日语法计划已完成！</h2>
+            <p class="muted">当前级别共 ${totalPool} 条精编语法，尚有 ${unseenTotal} 条新语法待学。</p>
+            <div class="row-gap" style="justify-content:center;margin-top:16px;">
+              ${unseenTotal > 0 ? `<button class="btn-dune" id="btn-g-add-more">＋ 再加学 5 条新语法</button>` : ""}
+              <button class="btn" data-gtab="quiz">去做专项刷题检验 →</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    const srs = state.srsGrammar[card.id];
+    const noteVal = state.notes[card.id] || "";
+
+    return `
+      ${tabsHtml}
+      <div class="srs-stage">
+        <div class="stage-toolbar study-compact-bar">
+          <div class="row-gap study-meta-row">
+            <span class="pill ${card.level.toLowerCase()}">${card.level}</span>
+            <span class="muted tabular study-count-text">到期 <strong>${reviewDue.length}</strong> · 新语法 <strong>${newQueue.length}</strong></span>
+          </div>
+          <div class="row-gap study-action-row">
+            <div class="study-gear-panel ${ui.grammarOptsOpen ? "open" : ""}" id="grammar-opts-panel">
+              <select id="grammar-limit-select" class="select-sm" style="width:auto;" title="每日新语法上限">
+                ${[5, 10, 20, 9999]
+                  .map((n) => `<option value="${n}" ${(state.dailyNewGrammarLimit ?? 10) === n ? "selected" : ""}>${n >= 9999 ? "新语法不限" : `每日 ${n} 条`}</option>`)
+                  .join("")}
+              </select>
+              ${renderStudyStyleControlsHtml()}
+            </div>
+            <div class="study-primary-btns">
+              <button class="btn-tts-sm ${ui.grammarReverse ? "active-toggle" : ""}" id="btn-g-reverse">⇄ 倒推<span class="kb-hint"> (${escapeHtml(kLabel("reverseGrammar"))})</span></button>
+              <button class="btn-tts-sm" id="btn-g-speak">🔊 例句<span class="kb-hint"> (${escapeHtml(kLabel("speakExample"))})</span></button>
+              <button class="btn-tts-sm study-gear-btn ${ui.grammarOptsOpen ? "active" : ""}" id="btn-grammar-opts" title="每日新语法上限设置" aria-label="语法选项">⚙</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="flashcard folding-bill card-enter ${ui.grammarFlipped ? "is-back" : "is-front"}" id="active-grammar-card">
+          <div class="swipe-pill" aria-hidden="true"></div>
+          <div class="fc-meta">
+            <span class="pill neutral">${ui.grammarReverse ? "倒推回忆：看中文与接续想句型" : "语法解析卡：看句型想接续与辨析"}</span>
+            <span class="muted tabular">${srs ? `已复习 ${srs.reps} 次` : "新语法"}</span>
+          </div>
+
+          <div class="fc-front">
+            ${
+              ui.grammarReverse
+                ? `<div class="fc-word g-reverse">${escapeHtml(card.meaning)}</div>
+                   <div class="fc-pos">接续提示：${escapeHtml(card.connection)}</div>
+                   ${ui.grammarFlipped ? "" : `<div class="fc-pos mobile-gesture-hint">↑ 上滑显示解析 · ↓ 下滑跳过</div>`}`
+                : `<div class="fc-word g-word">${escapeHtml(card.pattern)}</div>
+                   ${
+                     ui.grammarFlipped
+                       ? ""
+                       : `<div class="fc-pos desktop-hint">按 <kbd>${escapeHtml(kLabel("flip"))}</kbd> 展开解析，或按 <kbd>${escapeHtml(kLabel("skip"))}</kbd> 跳过移至队尾</div>
+                          <div class="fc-pos mobile-gesture-hint">↑ 上滑显示解析 · ↓ 下滑跳过</div>`
+                   }`
+            }
+          </div>
+
+          ${
+            ui.grammarFlipped
+              ? `
+              <div class="fold-crease"></div>
+              <div class="fc-back">
+                <div class="fc-meaning">${escapeHtml(card.pattern)}　—　${escapeHtml(card.meaning)}</div>
+                <div class="muted"><strong>接续：</strong>${escapeHtml(card.connection)}</div>
+                <div class="fc-nuance">
+                  <div><strong>核心语感：</strong>${escapeHtml(card.nuance)}</div>
+                  <div style="margin-top:6px;"><strong>易混辨析：</strong>${escapeHtml(card.confusable)}</div>
+                </div>
+                ${card.examples
+                  .map(
+                    (ex) => `
+                  <div class="fc-example">
+                    <div class="row-gap" style="justify-content:space-between;">
+                      <div class="fc-example-jp">${renderRuby(ex.jp, true)}</div>
+                      <button class="btn-tts-sm" data-speak="${escapeHtml(stripRuby(ex.jp))}">🔊</button>
+                    </div>
+                    <div class="fc-example-cn">${escapeHtml(ex.cn)}</div>
+                  </div>`
+                  )
+                  .join("")}
+                <div>
+                  <label class="mini-label" for="g-note">个人语法笔记</label>
+                  <textarea id="g-note" class="note-input" placeholder="记录自己的易错题或对比总结…">${escapeHtml(noteVal)}</textarea>
+                </div>
+              </div>
+            `
+              : `<div class="row-gap srs-front-dock" style="justify-content:center;">
+                  <button class="btn-dune" id="btn-g-flip">显示解析<span class="kb-hint"> (${escapeHtml(kLabel("flip"))})</span></button>
+                  <button class="btn soft" id="btn-g-skip-front">跳过<span class="kb-hint"> (${escapeHtml(kLabel("skip"))})</span></button>
+                </div>`
+          }
+        </div>
+
+        ${
+          ui.grammarFlipped
+            ? `
+            <div class="srs-actions srs-sticky-dock">
+              <button class="rate-btn r1" data-grate="1"><strong><span class="key-pill">${escapeHtml(kLabel("rate1"))}</span>生疏</strong><span>${previewIntervalLabel(srs, 1)}</span></button>
+              <button class="rate-btn r2" data-grate="2"><strong><span class="key-pill">${escapeHtml(kLabel("rate2"))}</span>模糊</strong><span>${previewIntervalLabel(srs, 2)}</span></button>
+              <button class="rate-btn r3" data-grate="3"><strong><span class="key-pill">${escapeHtml(kLabel("rate3"))}</span>熟悉</strong><span>${previewIntervalLabel(srs, 3)}</span></button>
+              <button class="rate-btn r4" data-grate="4"><strong><span class="key-pill">${escapeHtml(kLabel("rate4"))}</span>秒杀</strong><span>${previewIntervalLabel(srs, 4)}</span></button>
+              <button class="rate-btn rskip" id="btn-g-skip"><strong><span class="key-pill">${escapeHtml(kLabel("skip"))}</span>跳过</strong><span>移至本轮队尾</span></button>
+            </div>
+          `
+            : ""
+        }
+      </div>
+    `;
+  }
+
+  if (ui.grammarTab === "list") {
+    const gq = ui.grammarListQuery.trim().toLowerCase();
+    let list = filteredByLevel(GRAMMAR_DATA);
+    if (gq) {
+      list = list.filter(
+        (g) =>
+          g.pattern.toLowerCase().includes(gq) ||
+          g.meaning.toLowerCase().includes(gq) ||
+          (g.confusable || "").toLowerCase().includes(gq)
+      );
+    }
+    const active = list.find((g) => g.id === ui.grammarSelectedId) || list[0];
+    if (active) ui.grammarSelectedId = active.id;
+    return `
+      ${tabsHtml}
+      <div class="filter-bar">
+        <input id="grammar-list-search" class="filter-input" type="search" placeholder="筛选 80 条语法（如：かねない / ばかりか / 余儀なく / 辨析关键词）…" value="${escapeHtml(ui.grammarListQuery)}" />
+        <span class="muted tabular">共匹配 <strong>${list.length}</strong> 条</span>
+      </div>
+      <div class="split-layout">
+        <div class="item-list">
+          ${list
+            .map(
+              (g) => `
+            <button class="list-row ${g.id === active?.id ? "active" : ""}" data-gselect="${g.id}">
+              <div class="list-row-top">
+                <span>${escapeHtml(g.pattern)}</span>
+                <span class="pill ${g.level.toLowerCase()}">${g.level}</span>
+              </div>
+              <div class="list-row-sub">${escapeHtml(g.meaning)}</div>
+            </button>`
+            )
+            .join("")}
+        </div>
+        ${
+          active
+            ? `
+          <div class="card">
+            <div class="row-gap" style="justify-content:space-between;">
+              <h2 style="margin:0;font-size:24px;">${escapeHtml(active.pattern)}</h2>
+              <span class="pill ${active.level.toLowerCase()}">${active.level}</span>
+            </div>
+            <p style="font-size:17px;font-weight:700;margin:10px 0 6px;">${escapeHtml(active.meaning)}</p>
+            <p class="muted" style="margin:0 0 12px;"><strong>接续规则：</strong>${escapeHtml(active.connection)}</p>
+            <div class="fc-nuance">
+              <div><strong>精讲：</strong>${escapeHtml(active.nuance)}</div>
+              <div style="margin-top:8px;"><strong>高频易混辨析：</strong>${escapeHtml(active.confusable)}</div>
+            </div>
+            <h3 style="margin:18px 0 10px;font-size:14px;">例句精读（点击汉字可即时查词）</h3>
+            ${active.examples
+              .map(
+                (ex) => `
+              <div class="fc-example" style="margin-bottom:10px;">
+                <div class="row-gap" style="justify-content:space-between;">
+                  <div class="fc-example-jp">${renderRuby(ex.jp, true)}</div>
+                  <button class="btn-tts-sm" data-speak="${escapeHtml(stripRuby(ex.jp))}">🔊 朗读</button>
+                </div>
+                <div class="fc-example-cn">${escapeHtml(ex.cn)}</div>
+              </div>`
+              )
+              .join("")}
+          </div>`
+            : ""
+        }
+      </div>
+    `;
+  }
+
+  if (!ui.quizQueue.length) rebuildQuizQueue();
+  const q = ui.quizQueue[ui.quizIndex];
+
+  return `
+    ${tabsHtml}
+    <div class="quiz-card">
+      <div class="stage-toolbar" style="margin-bottom:14px;">
+        <div class="row-gap">
+          <button class="btn ${ui.quizCategory === "ALL" ? "active-toggle" : ""}" data-qcat="ALL">全部专项</button>
+          <button class="btn ${ui.quizCategory === "词汇" ? "active-toggle" : ""}" data-qcat="词汇">词汇</button>
+          <button class="btn ${ui.quizCategory === "文法" ? "active-toggle" : ""}" data-qcat="文法">文法</button>
+          <button class="btn ${ui.quizCategory === "WRONG" ? "active-toggle" : ""}" data-qcat="WRONG">错题重练 (${state.wrongQuizIds.length})</button>
+        </div>
+        <span class="muted tabular">${ui.quizQueue.length ? `第 ${ui.quizIndex + 1} / ${ui.quizQueue.length} 题` : "0 题"}</span>
+      </div>
+
+      ${
+        !q
+          ? `<div class="card" style="text-align:center;padding:42px;">当前筛选下暂无题目（若在错题重练中，说明错题已全部消灭 🎉）。</div>`
+          : `
+        <div class="card">
+          <div class="row-gap" style="justify-content:space-between;">
+            <div class="row-gap">
+              <span class="pill ${q.level.toLowerCase()}">${q.level}</span>
+              <span class="pill neutral">${q.category}</span>
+            </div>
+            <button class="btn-tts-sm" data-speak="${escapeHtml(q.stem.replace(/（\s*）/g, q.options[q.answer]))}">🔊 朗读完整句</button>
+          </div>
+          <div class="quiz-stem">${escapeHtml(q.stem)}</div>
+          <div class="quiz-options">
+            ${q.options
+              .map((opt, idx) => {
+                let cls = "quiz-opt";
+                if (ui.quizSelectedOpt !== null) {
+                  if (idx === q.answer) cls += " correct";
+                  else if (idx === ui.quizSelectedOpt) cls += " wrong";
+                }
+                return `<button class="${cls}" data-qopt="${idx}" ${ui.quizSelectedOpt !== null ? "disabled" : ""}>
+                  <span class="opt-num">${escapeHtml(kLabel(`rate${idx + 1}`))}</span>
+                  <span>${escapeHtml(opt)}</span>
+                </button>`;
+              })
+              .join("")}
+          </div>
+          ${
+            ui.quizSelectedOpt !== null
+              ? `
+              <div class="explain-box">
+                <div style="font-weight:700;margin-bottom:5px;color:${ui.quizSelectedOpt === q.answer ? "var(--good)" : "var(--n1)"};">
+                  ${ui.quizSelectedOpt === q.answer ? "✓ 回答正确！" : `✕ 回答有误（正确答案：${q.answer + 1}. ${escapeHtml(q.options[q.answer])}）· 已自动收入错题本`}
+                </div>
+                <div>${escapeHtml(q.explain)}</div>
+                <div class="row-gap mt-12">
+                  <button class="btn primary" id="btn-quiz-next">下一题 (${escapeHtml(kLabel("flip"))} / Enter) →</button>
+                  <button class="btn soft" data-lookup-word="${escapeHtml(q.options[q.answer])}">查词：${escapeHtml(q.options[q.answer])}</button>
+                </div>
+              </div>
+            `
+              : `<div class="row-gap mt-12" style="justify-content:space-between;">
+                  <span class="muted">键盘按 <kbd>${escapeHtml(kLabel("rate1"))}</kbd>/<kbd>${escapeHtml(kLabel("rate2"))}</kbd>/<kbd>${escapeHtml(kLabel("rate3"))}</kbd>/<kbd>${escapeHtml(kLabel("rate4"))}</kbd> 直接作答，按 <kbd>${escapeHtml(kLabel("skip"))}</kbd> 跳过本题</span>
+                  <button class="btn soft" id="btn-quiz-skip" style="padding:5px 12px;font-size:12px;">跳过此题 (${escapeHtml(kLabel("skip"))})</button>
+                </div>`
+          }
+        </div>
+      `
+      }
+    </div>
+  `;
+}
+
+function skipCurrentGrammar() {
+  const { card } = pickCurrentGrammarCard();
+  if (!card) return;
+  const info = getGrammarDailyQueue();
+  if (info.queue.length <= 1) {
+    toast("当前队列仅剩这一条语法");
+    return;
+  }
+  sfx("tap");
+  ui.grammarDeferredIds = ui.grammarDeferredIds.filter((id) => id !== card.id);
+  ui.grammarDeferredIds.push(card.id);
+  const nextQueue = getGrammarDailyQueue().queue;
+  ui.grammarCardId = nextQueue[0]?.id || null;
+  ui.grammarFlipped = false;
+  render();
+}
+
+function rateCurrentGrammar(quality) {
+  const { card } = pickCurrentGrammarCard();
+  if (!card) return;
+  sfx(quality >= 3 ? "swap" : "tap");
+  const wasNew = !state.srsGrammar[card.id];
+  state.srsGrammar[card.id] = computeNextSrs(state.srsGrammar[card.id], quality);
+  if (wasNew) markSeenNewToday("grammar", card.id);
+  ui.grammarDeferredIds = ui.grammarDeferredIds.filter((id) => id !== card.id);
+  logStudy("grammar", 1);
+  persistState(state);
+  ui.grammarCardId = null;
+  ui.grammarFlipped = false;
+  updateBadges();
+  render();
+}
+
+function answerQuiz(optIdx) {
+  const q = ui.quizQueue[ui.quizIndex];
+  if (!q || ui.quizSelectedOpt !== null) return;
+  ui.quizSelectedOpt = optIdx;
+  const correct = optIdx === q.answer;
+  sfx(correct ? "success" : "wrong");
+  state.quizHistory[q.id] = { correct, at: Date.now() };
+  if (!correct) {
+    if (!state.wrongQuizIds.includes(q.id)) state.wrongQuizIds.unshift(q.id);
+  } else {
+    state.wrongQuizIds = state.wrongQuizIds.filter((id) => id !== q.id);
+  }
+  logStudy("quiz", 1);
+  persistState(state);
+  updateBadges();
+  render();
+}
+
+function nextQuiz() {
+  if (!ui.quizQueue.length) return;
+  sfx("tap");
+  ui.quizIndex = (ui.quizIndex + 1) % ui.quizQueue.length;
+  ui.quizSelectedOpt = null;
+  render();
+}
+
+// ===== View 4: Listening & Shadowing Studio (Soft Aurora + OTP Dictation Grid) =====
+function getActiveListeningTrack() {
+  if (ui.localTrack && ui.listenTrackId === ui.localTrack.id) return ui.localTrack;
+  const list = filteredByLevel(LISTENING_DATA);
+  const found = list.find((t) => t.id === ui.listenTrackId) || list[0] || LISTENING_DATA[0];
+  ui.listenTrackId = found.id;
+  return found;
+}
+
+function playListeningSentence(idx) {
+  const track = getActiveListeningTrack();
+  if (!track || !track.sentences[idx]) return;
+  ui.listenSentenceIdx = idx;
+  ui.listenDictInput = "";
+  ui.listenDictResult = null;
+  const sent = track.sentences[idx];
+
+  if (!state.listenCompleted[track.id]) {
+    state.listenCompleted[track.id] = Date.now();
+    logStudy("listen", 1);
+    persistState(state);
+  }
+
+  if (track.isLocal && ui.localAudioEl) {
+    ui.localAudioEl.playbackRate = ui.listenRate;
+    ui.localAudioEl.currentTime = sent.start || 0;
+    ui.localAudioEl.play().catch(() => {});
+  } else {
+    const voice = sent.voice || state.voice;
+    speakText(sent.jp, {
+      voice,
+      rate: ui.listenRate,
+      onEnded: () => {
+        if (ui.listenLoop && currentView === "listening") {
+          setTimeout(() => playListeningSentence(idx), 450);
+        }
+      }
+    });
+  }
+  render();
+}
+
+function playAllListeningFrom(startIdx = 0) {
+  const track = getActiveListeningTrack();
+  if (!track) return;
+  if (track.isLocal && ui.localAudioEl) {
+    ui.localAudioEl.playbackRate = ui.listenRate;
+    ui.localAudioEl.currentTime = track.sentences[startIdx]?.start || 0;
+    ui.localAudioEl.play().catch(() => {});
+    return;
+  }
+  const step = (idx) => {
+    if (currentView !== "listening" || idx >= track.sentences.length) return;
+    ui.listenSentenceIdx = idx;
+    render();
+    const sent = track.sentences[idx];
+    speakText(sent.jp, {
+      voice: sent.voice || state.voice,
+      rate: ui.listenRate,
+      onEnded: () => {
+        if (ui.listenLoop) {
+          setTimeout(() => step(idx), 450);
+        } else {
+          setTimeout(() => step(idx + 1), 350);
+        }
+      }
+    });
+  };
+  step(startIdx);
+}
+
+function renderOtpCellsHtml(targetLen, currentVal) {
+  const chars = Array.from(currentVal || "");
+  const count = Math.max(2, Math.min(14, targetLen));
+  let html = "";
+  for (let i = 0; i < count; i++) {
+    const ch = chars[i] || "";
+    const isCaret = i === chars.length;
+    html += `<span class="otp-cell ${ch ? "filled" : ""} ${isCaret ? "caret" : ""}">${escapeHtml(ch)}</span>`;
+  }
+  return html;
+}
+
+function renderListening() {
+  const list = [...filteredByLevel(LISTENING_DATA)];
+  if (ui.localTrack) list.unshift(ui.localTrack);
+  const track = getActiveListeningTrack();
+
+  return `
+    <div class="split-layout">
+      <div>
+        <div class="item-list">
+          ${list
+            .map(
+              (t) => `
+            <button class="list-row ${t.id === track.id ? "active" : ""}" data-ltrack="${t.id}">
+              <div class="list-row-top">
+                <span>${escapeHtml(t.title)}</span>
+                <span class="pill ${t.level === "N1" ? "n1" : t.level === "N2" ? "n2" : "good"}">${escapeHtml(t.level)}</span>
+              </div>
+              <div class="list-row-sub">${escapeHtml(t.category || "精听")} · ${t.sentences.length} 句</div>
+            </button>`
+            )
+            .join("")}
+        </div>
+
+        <div class="card mt-12" style="padding:16px;">
+          <div style="font-size:13.5px;font-weight:700;margin-bottom:6px;">导入本地音频 + LRC/SRT</div>
+          <p class="muted" style="margin:0 0 10px;font-size:12px;">导入自己的 JLPT 真题听力 MP3 与字幕，自动切句精听并标注振假名。</p>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <label class="btn soft full" style="cursor:pointer;font-size:12.5px;">
+              1. 选择本地音频 (MP3/WAV)
+              <input type="file" id="input-local-audio" accept="audio/*" class="hidden" />
+            </label>
+            <label class="btn soft full" style="cursor:pointer;font-size:12.5px;">
+              2. 选择对应字幕 (LRC/SRT)
+              <input type="file" id="input-local-sub" accept=".lrc,.srt,.txt" class="hidden" />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row-gap" style="justify-content:space-between;margin-bottom:10px;">
+          <div>
+            <h2 class="shiny-text" style="margin:0;font-size:20px;">${escapeHtml(track.title)}</h2>
+            <div class="muted">${escapeHtml(track.summary || "")}</div>
+          </div>
+          <span class="pill ${track.level === "N1" ? "n1" : "n2"}">${escapeHtml(track.level)}</span>
+        </div>
+
+        <div class="listen-controls">
+          <button class="btn primary" id="btn-l-play-all">▶ 连播全文</button>
+          <button class="btn" id="btn-l-play-one">🔊 单句 (Space)</button>
+          <button class="btn" id="btn-l-stop">■ 停止</button>
+          <button class="btn ${ui.listenLoop ? "active-toggle" : ""}" id="btn-l-loop">🔁 循环 (L)</button>
+          <select id="select-l-rate" class="select-pill">
+            ${[0.75, 0.9, 1.0, 1.15, 1.3]
+              .map((r) => `<option value="${r}" ${ui.listenRate === r ? "selected" : ""}>${r.toFixed(2).replace(/\.00$/, ".0")}x</option>`)
+              .join("")}
+          </select>
+          <button class="btn ${ui.listenShowText ? "active-toggle" : ""}" id="btn-l-text">原文</button>
+          <button class="btn ${ui.listenShowCn ? "active-toggle" : ""}" id="btn-l-cn">翻译</button>
+          <button class="btn ${ui.listenDictation ? "active-toggle" : ""}" id="btn-l-dict">✎ 听写格</button>
+          <button class="btn ${ui.recording ? "danger" : "soft"}" id="btn-l-record">${ui.recording ? "● 停止录音" : "🎙 跟读"}</button>
+          ${ui.shadowBlobUrl ? `<audio controls src="${ui.shadowBlobUrl}" style="height:30px;max-width:200px;"></audio>` : ""}
+        </div>
+
+        <div>
+          ${track.sentences
+            .map((s, idx) => {
+              const isAct = idx === ui.listenSentenceIdx;
+              const plain = stripRuby(s.jp);
+              let jpHtml = s.kakasiHtml || renderRuby(s.jp, true);
+              if (ui.listenDictation && isAct && s.blank) {
+                const masked = plain.replace(s.blank, "【　　　　】");
+                jpHtml = escapeHtml(masked);
+              }
+              return `
+                <div class="sentence-card ${isAct ? "active" : ""}" data-sidx="${idx}">
+                  <div class="sentence-head">
+                    <strong>#${idx + 1} · ${escapeHtml(s.speaker || "朗读")}</strong>
+                    <span>${s.start !== undefined ? `${s.start.toFixed(1)}s` : (s.voice?.includes("Keita") ? "Keita 男声" : "Nanami 女声")}</span>
+                  </div>
+                  <div class="sentence-jp ${ui.listenShowText ? "" : "blurred"}">${jpHtml}</div>
+                  ${ui.listenShowCn && s.cn ? `<div class="sentence-cn">${escapeHtml(s.cn)}</div>` : ""}
+                  ${
+                    ui.listenDictation && isAct
+                      ? `
+                      <div class="dictation-box" data-stop-prop="1">
+                        ${
+                          s.blank
+                            ? `<div class="otp-slots" id="otp-slots" data-otp-len="${Array.from(s.blank).length}" title="点击输入空缺关键词（兼容日语输入法）">${renderOtpCellsHtml(Array.from(s.blank).length, ui.listenDictInput)}</div>`
+                            : ""
+                        }
+                        <div class="dictation-row">
+                          <input id="dict-input" class="dictation-input" placeholder="听音频输入空缺关键词（${s.blank ? Array.from(s.blank).length + " 字" : "听写内容"}），按 Enter 核对…" value="${escapeHtml(ui.listenDictInput)}" />
+                          <button class="btn primary" id="btn-dict-check">核对</button>
+                          <button class="btn soft" id="btn-dict-reveal">看答案</button>
+                          ${
+                            ui.listenDictResult
+                              ? `<span class="dictation-feedback" style="color:${ui.listenDictResult.ok ? "var(--good)" : "var(--n1)"};">${escapeHtml(ui.listenDictResult.msg)}</span>`
+                              : ""
+                          }
+                        </div>
+                      </div>`
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ===== View 5: Reading & Furigana Lab =====
+function renderReading() {
+  const list = filteredByLevel(READING_DATA);
+  const active = list.find((r) => r.id === ui.readingId) || list[0] || READING_DATA[0];
+  ui.readingId = active.id;
+
+  const tabsHtml = `
+    <div class="subtabs">
+      <button class="subtab ${ui.readingMode === "builtin" ? "active" : ""}" data-rmode="builtin">N2 / N1 长难句精读</button>
+      <button class="subtab ${ui.readingMode === "custom" ? "active" : ""}" data-rmode="custom">粘贴任意日语文章（自动标假名）</button>
+    </div>
+  `;
+
+  if (ui.readingMode === "custom") {
+    return `
+      ${tabsHtml}
+      <div class="card">
+        <h2 class="card-title">自定义文章振假名与划词工作台</h2>
+        <p class="muted" style="margin-top:0;">粘贴新闻、小说、JLPT 阅读真题或 NHK Easy 文章，点击「自动标注假名」后，每个汉字都会加上振り仮名，点击汉字或划词即可即时查词并朗读。</p>
+        <textarea id="custom-reading-input" class="paste-area" placeholder="ここに日本語の文章を貼り付けてください…">${escapeHtml(ui.customText)}</textarea>
+        <div class="row-gap mt-12">
+          <button class="btn-dune" id="btn-annotate-custom">✨ 自动标注振假名</button>
+          <button class="btn" id="btn-speak-custom">🔊 Edge-TTS 朗读全文</button>
+          <button class="btn soft" id="btn-demo-custom">填入一段 N1 示例</button>
+        </div>
+        ${ui.customLinesHtml ? `<div class="reading-body mt-16">${ui.customLinesHtml}</div>` : ""}
+      </div>
+    `;
+  }
+
+  const q = active.question;
+  return `
+    ${tabsHtml}
+    <div class="split-layout">
+      <div class="item-list">
+        ${list
+          .map(
+            (r) => `
+          <button class="list-row ${r.id === active.id ? "active" : ""}" data-rid="${r.id}">
+            <div class="list-row-top">
+              <span>${escapeHtml(r.title)}</span>
+              <span class="pill ${r.level.toLowerCase()}">${r.level}</span>
+            </div>
+            <div class="list-row-sub">${escapeHtml(r.genre)}</div>
+          </button>`
+          )
+          .join("")}
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card">
+          <div class="row-gap" style="justify-content:space-between;margin-bottom:10px;">
+            <div>
+              <h2 style="margin:0;font-size:20px;">${escapeHtml(active.title)}</h2>
+              <span class="muted">${escapeHtml(active.genre)} · 点击带假名词语或划选任意文本即时查词</span>
+            </div>
+            <div class="row-gap">
+              <button class="btn-tts-sm" id="btn-read-speak">🔊 朗读</button>
+              <button class="btn ${ui.readingShowBreakdown ? "active-toggle" : ""}" id="btn-read-breakdown">长难句拆解</button>
+              <button class="btn ${ui.readingShowCn ? "active-toggle" : ""}" id="btn-read-cn">参考译文</button>
+            </div>
+          </div>
+
+          <div class="reading-body">
+            ${active.paragraphs.map((p) => `<p>${renderRuby(p, true)}</p>`).join("")}
+          </div>
+
+          ${
+            ui.readingShowCn
+              ? `<div class="fc-nuance mt-12"><strong>参考译文：</strong>${escapeHtml(active.cn)}</div>`
+              : ""
+          }
+        </div>
+
+        ${
+          ui.readingShowBreakdown && active.longSentence
+            ? `
+          <div class="card">
+            <h3 class="card-title">长难句结构拆解</h3>
+            <div class="fc-example-jp" style="padding:12px 14px;background:var(--stage-bg);border-radius:14px;border:1px solid var(--border);">
+              ${renderRuby(active.longSentence.jp, true)}
+            </div>
+            <div class="clause-grid">
+              ${active.longSentence.clauses
+                .map(
+                  (c) => `
+                <div class="clause-item">
+                  <div class="clause-role">${escapeHtml(c.role)}</div>
+                  <div>
+                    <div class="clause-jp">${escapeHtml(c.text)}</div>
+                    <div class="clause-note">${escapeHtml(c.note)}</div>
+                  </div>
+                </div>`
+                )
+                .join("")}
+            </div>
+          </div>`
+            : ""
+        }
+
+        ${
+          q
+            ? `
+          <div class="card">
+            <h3 class="card-title">随堂读解自测</h3>
+            <div style="font-weight:700;margin-bottom:12px;">${escapeHtml(q.prompt)}</div>
+            <div class="quiz-options">
+              ${q.options
+                .map((opt, idx) => {
+                  let cls = "quiz-opt";
+                  if (ui.readingAns !== null) {
+                    if (idx === q.answer) cls += " correct";
+                    else if (idx === ui.readingAns) cls += " wrong";
+                  }
+                  return `<button class="${cls}" data-ropt="${idx}">
+                    <span class="opt-num">${idx + 1}</span>
+                    <span>${escapeHtml(opt)}</span>
+                  </button>`;
+                })
+                .join("")}
+            </div>
+            ${
+              ui.readingAns !== null
+                ? `<div class="explain-box"><strong>解析：</strong>${escapeHtml(q.explain)}</div>`
+                : ""
+            }
+          </div>`
+            : ""
+        }
+      </div>
+    </div>
+  `;
+}
+
+// ===== View 6: Notebook & Wrong Bank & Import =====
+function renderNotebook() {
+  const starredItems = allVocab().filter((v) => state.starredVocab.includes(v.id));
+  const wrongItems = QUIZ_DATA.filter((q) => state.wrongQuizIds.includes(q.id));
+
+  const tabsHtml = `
+    <div class="subtabs">
+      <button class="subtab ${ui.notebookTab === "vocab" ? "active" : ""}" data-nbtab="vocab">生词本 (${starredItems.length})</button>
+      <button class="subtab ${ui.notebookTab === "wrong" ? "active" : ""}" data-nbtab="wrong">错题本 (${wrongItems.length})</button>
+      <button class="subtab ${ui.notebookTab === "import" ? "active" : ""}" data-nbtab="import">批量导入词库 (CSV/TSV)</button>
+    </div>
+  `;
+
+  if (ui.notebookTab === "vocab") {
+    return `
+      ${tabsHtml}
+      <div class="card">
+        <h2 class="card-title">我的生词本</h2>
+        ${
+          !starredItems.length
+            ? `<p class="muted">生词本还是空的。在背单词时按 <kbd>S</kbd>，点右下角「＋ 速记」，或在阅读中点击汉字查词即可一键收藏。</p>`
+            : `<div style="display:flex;flex-direction:column;gap:10px;">
+                ${starredItems
+                  .map(
+                    (v) => `
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:13px 16px;border:1px solid var(--border);border-radius:16px;background:var(--stage-bg);">
+                    <div>
+                      <div class="row-gap">
+                        <strong style="font-size:17px;">${escapeHtml(v.word)}</strong>
+                        <span class="muted">[${escapeHtml(v.reading)}]</span>
+                        <span class="pill ${v.level.toLowerCase()}">${v.level}</span>
+                      </div>
+                      <div style="margin-top:3px;">${escapeHtml(v.meaning)}</div>
+                      ${state.notes[v.id] ? `<div class="muted" style="font-size:12px;margin-top:2px;">笔记：${escapeHtml(state.notes[v.id])}</div>` : ""}
+                    </div>
+                    <div class="row-gap">
+                      <button class="btn-tts-sm" data-speak="${escapeHtml(v.word)}">🔊</button>
+                      <button class="btn soft" data-unstar="${v.id}">移除</button>
+                    </div>
+                  </div>`
+                  )
+                  .join("")}
+              </div>`
+        }
+      </div>
+    `;
+  }
+
+  if (ui.notebookTab === "wrong") {
+    return `
+      ${tabsHtml}
+      <div class="card">
+        <div class="card-title">
+          <span>自动收录的错题（${wrongItems.length}）</span>
+          ${wrongItems.length ? `<button class="btn primary" id="btn-retry-wrong">立即错题重练 →</button>` : ""}
+        </div>
+        ${
+          !wrongItems.length
+            ? `<p class="muted">目前没有错题记录。去「语法与刷题」板块挑战几道 N2/N1 专项题吧！</p>`
+            : `<div style="display:flex;flex-direction:column;gap:12px;">
+                ${wrongItems
+                  .map(
+                    (q) => `
+                  <div style="padding:14px 16px;border:1px solid var(--border);border-radius:16px;background:var(--stage-bg);">
+                    <div class="row-gap" style="margin-bottom:6px;">
+                      <span class="pill ${q.level.toLowerCase()}">${q.level}</span>
+                      <span class="pill neutral">${q.category}</span>
+                    </div>
+                    <div style="font-weight:700;margin-bottom:6px;">${escapeHtml(q.stem)}</div>
+                    <div style="color:var(--good);font-size:13.5px;font-weight:600;">正确答案：${escapeHtml(q.options[q.answer])}</div>
+                    <div class="muted" style="margin-top:4px;">${escapeHtml(q.explain)}</div>
+                  </div>`
+                  )
+                  .join("")}
+              </div>`
+        }
+      </div>
+    `;
+  }
+
+  return `
+    ${tabsHtml}
+    <div class="card">
+      <h2 class="card-title">批量导入自定义词库（CSV / TSV）</h2>
+      <p class="muted" style="margin-top:0;">支持每行格式：<code>单词,假名读音,中文释义,级别(N1/N2),例句,例句翻译</code>（也支持从 Excel / Anki 导出的 Tab 分隔文本）。导入后自动进入艾宾浩斯 SRS 复习队列。</p>
+      <textarea id="csv-import-text" class="paste-area" placeholder="例：&#10;模索,もさく,摸索、探索,N1,新しい解決策を模索している。,正在摸索新的解决方案。&#10;看過,かんか,坐视不管、忽视,N1,この問題は看過できない。,这个问题不能坐视不管。"></textarea>
+      <div class="row-gap mt-12">
+        <button class="btn-dune" id="btn-do-csv-import">导入到我的词库</button>
+        <label class="btn soft" style="cursor:pointer;">
+          从文件选择 .csv / .tsv
+          <input type="file" id="input-csv-file" accept=".csv,.tsv,.txt" class="hidden" />
+        </label>
+      </div>
+    </div>
+  `;
+}
+
+// ===== Main Render & Event Wiring =====
+// Vertical swipe gestures on front Vocab/Grammar cards: swipe up = show answer, swipe down = skip (no tap-to-flip)
+function bindStudyCardGestures(cardEl, { isFlipped, onSwipeUp, onSwipeDown }) {
+  if (!cardEl || isFlipped) return;
+  const pill = cardEl.querySelector(".swipe-pill");
+  let startX = 0;
+  let startY = 0;
+  let lastDx = 0;
+  let lastDy = 0;
+  let tracking = false;
+
+  const resetVisual = () => {
+    cardEl.classList.remove("swiping");
+    cardEl.style.transform = "";
+    if (pill) {
+      pill.textContent = "";
+      pill.classList.remove("visible", "up", "down");
+    }
+  };
+
+  const begin = (x, y, target) => {
+    if (document.body.classList.contains("sb-dbg-picking")) return false;
+    if (target?.closest?.("textarea,input,select,button,a")) return false;
+    startX = x;
+    startY = y;
+    lastDx = 0;
+    lastDy = 0;
+    tracking = true;
+    return true;
+  };
+
+  const move = (x, y) => {
+    if (!tracking) return false;
+    lastDx = x - startX;
+    lastDy = y - startY;
+    const ax = Math.abs(lastDx);
+    const ay = Math.abs(lastDy);
+    if (ay > 10 && ay >= ax * 0.9) {
+      cardEl.classList.add("swiping");
+      const offset = Math.max(-64, Math.min(64, lastDy * 0.55));
+      cardEl.style.transform = `translateY(${offset.toFixed(1)}px)`;
+      if (pill) {
+        pill.classList.add("visible");
+        pill.classList.toggle("up", lastDy < 0);
+        pill.classList.toggle("down", lastDy > 0);
+        pill.textContent = lastDy < 0 ? "↑ 松手显示答案" : "↓ 松手跳过";
+      }
+      return true;
+    }
+    return false;
+  };
+
+  const finish = () => {
+    if (!tracking) return;
+    tracking = false;
+    const dir = classifyCardSwipe(lastDx, lastDy);
+    if (Math.abs(lastDx) > 8 || Math.abs(lastDy) > 8) {
+      debugCtrl?.log("SWIPE", `view=${currentView} dx=${Math.round(lastDx)} dy=${Math.round(lastDy)} -> ${dir || "none"}`);
+    }
+    resetVisual();
+    if (dir === "up" && onSwipeUp) onSwipeUp();
+    else if (dir === "down" && onSwipeDown) onSwipeDown();
+  };
+
+  // Native Touch Events with passive:false prevent iOS/Android scroll & pull-to-refresh from stealing the gesture
+  cardEl.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1) return;
+    begin(e.touches[0].clientX, e.touches[0].clientY, e.target);
+  }, { passive: true });
+
+  cardEl.addEventListener("touchmove", (e) => {
+    if (!tracking || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (move(t.clientX, t.clientY) && e.cancelable) {
+      e.preventDefault();
+    }
+  }, { passive: false });
+
+  cardEl.addEventListener("touchend", finish, { passive: true });
+  cardEl.addEventListener("touchcancel", () => { tracking = false; resetVisual(); }, { passive: true });
+
+  // Mouse drag fallback for desktop / emulator verification
+  cardEl.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    if (!begin(e.clientX, e.clientY, e.target)) return;
+    const onMouseMove = (ev) => move(ev.clientX, ev.clientY);
+    const onMouseUp = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      finish();
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  });
+}
+
+function render() {
+  document.body.dataset.view = currentView;
+  if (unmountSphere) {
+    unmountSphere();
+    unmountSphere = null;
+  }
+
+  const titleEl = document.getElementById("page-title");
+  if (titleEl) titleEl.textContent = VIEW_TITLES[currentView] || "烧饼日语";
+
+  document.querySelectorAll(".dock-item").forEach((n) => {
+    n.classList.toggle("active", n.dataset.view === currentView);
+  });
+
+  // Keep Vocab crisp & blur-free; Soft Aurora only on Listening ambient stage
+  const stage = document.getElementById("workspace-stage");
+  if (stage) {
+    stage.classList.toggle("stage-aurora", currentView === "listening");
+  }
+
+  const root = document.getElementById("app-content");
+  if (root) {
+    root.style.setProperty("--fc-word-scale", String(resolveStudyFontScale(state.studyFontScale) / 100));
+    root.classList.toggle("study-bold-core", !!state.studyBold);
+  }
+  if (currentView === "dashboard") root.innerHTML = renderDashboard();
+  else if (currentView === "vocab") root.innerHTML = renderVocab();
+  else if (currentView === "grammar") root.innerHTML = renderGrammar();
+  else if (currentView === "listening") root.innerHTML = renderListening();
+  else if (currentView === "reading") root.innerHTML = renderReading();
+  else if (currentView === "notebook") root.innerHTML = renderNotebook();
+
+  bindViewEvents(root);
+  bindTiltCards(root);
+  bindScrubSliders(root, handleScrubChange);
+
+  // Mount 3D Knowledge Sphere strictly on Dashboard
+  if (currentView === "dashboard") {
+    const canvas = document.getElementById("knowledge-sphere");
+    if (canvas) {
+      const vocabList = filteredByLevel(allVocab());
+      const mastered = vocabList.filter((v) => (state.srsVocab[v.id]?.reps || 0) >= 2).length;
+      const n1Cnt = vocabList.filter((v) => v.level === "N1").length;
+      unmountSphere = mountDataSphere(canvas, {
+        masteredRatio: Math.max(0.1, mastered / Math.max(1, Math.min(vocabList.length, 200))),
+        n1Ratio: vocabList.length ? n1Cnt / vocabList.length : 0.55
+      });
+    }
+  }
+  // Optional auto-speak in Vocab SRS view
+  if (currentView === "vocab" && ui.vocabTab === "srs") {
+    const cfg = getTtsConfig();
+    const { card } = pickCurrentVocabCard();
+    if (card) {
+      const key = `${card.id}|${ui.vocabFlipped ? "back" : "front"}`;
+      if (key !== ui.lastAutoSpokenKey) {
+        ui.lastAutoSpokenKey = key;
+        if (!ui.vocabFlipped && cfg.autoSpeakWord) {
+          speakVocabCardWord(card);
+        } else if (ui.vocabFlipped && cfg.autoSpeakExample && card.example) {
+          speakText(card.example);
+        }
+      }
+    }
+  }
+  debugCtrl?.refreshOverlays();
+}
+
+function bindViewEvents(root) {
+  root.querySelectorAll("[data-jump]").forEach((el) => {
+    el.addEventListener("click", () => switchView(el.dataset.jump));
+  });
+  root.querySelectorAll("[data-speak]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      speakText(el.dataset.speak);
+    });
+  });
+  root.querySelectorAll("[data-lookup]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openLookup(el.dataset.lookup, el);
+    });
+  });
+  root.querySelectorAll("[data-lookup-word]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openLookup(el.dataset.lookupWord, el);
+    });
+  });
+  root.querySelectorAll("[data-open-keybinds]").forEach((el) => {
+    el.addEventListener("click", openKeybindModal);
+  });
+
+  // Dashboard quick browse & heatmap theme swatches
+  const dashBrowse = document.getElementById("btn-dash-browse-vocab");
+  if (dashBrowse) {
+    dashBrowse.addEventListener("click", () => {
+      ui.vocabTab = "browse";
+      switchView("vocab");
+    });
+  }
+  root.querySelectorAll("[data-hm]").forEach((sw) => {
+    sw.addEventListener("click", () => {
+      sfx("tap");
+      state.heatmapTheme = sw.dataset.hm;
+      persistState(state);
+      render();
+    });
+  });
+
+  // Dashboard backup/restore
+  const expBtn = document.getElementById("btn-export-json");
+  if (expBtn) {
+    expBtn.addEventListener("click", () => {
+      sfx("tap");
+      const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `shaobing-jp-backup-${todayKey()}.json`;
+      a.click();
+      toast("已导出本地学习进度备份");
+    });
+  }
+  const impJson = document.getElementById("input-import-json");
+  if (impJson) {
+    impJson.addEventListener("change", async () => {
+      const file = impJson.files?.[0];
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        state = { ...state, ...parsed };
+        persistState(state);
+        applyThemeAndFurigana();
+        updateBadges();
+        render();
+        sfx("success");
+        toast("备份恢复成功！");
+      } catch {
+        sfx("wrong");
+        toast("JSON 文件格式无效");
+      }
+    });
+  }
+
+  // Study card appearance: bold toggle (font-size scrub slider is bound by bindScrubSliders)
+  root.querySelectorAll("[data-study-bold]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      sfx("tap");
+      state.studyBold = cb.checked;
+      persistState(state);
+      render();
+    });
+  });
+
+  // Vocab view events
+  root.querySelectorAll("[data-vtab], [data-ctab]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      ui.vocabTab = b.dataset.vtab || b.dataset.ctab;
+      if (
+        ui.vocabTab === "challenge" &&
+        (ui.challengeQueue.length === 0 || ui.challengeIndex >= ui.challengeQueue.length)
+      ) {
+        rebuildVocabChallenge();
+      }
+      render();
+    });
+  });
+  const vfSel = document.getElementById("vocab-freq-select");
+  if (vfSel) {
+    vfSel.addEventListener("change", () => {
+      ui.vocabFreqFilter = vfSel.value;
+      ui.vocabBrowsePage = 1;
+      ui.vocabCardId = null;
+      updateBadges();
+      render();
+    });
+  }
+  const vlSel = document.getElementById("vocab-limit-select");
+  if (vlSel) {
+    vlSel.addEventListener("change", () => {
+      state.dailyNewVocabLimit = Number(vlSel.value);
+      ui.vocabExtraNew = 0;
+      persistState(state);
+      updateBadges();
+      render();
+    });
+  }
+  const vsSel = document.getElementById("vocab-status-select");
+  if (vsSel) {
+    vsSel.addEventListener("change", () => {
+      ui.vocabBrowseStatus = vsSel.value;
+      ui.vocabBrowsePage = 1;
+      render();
+    });
+  }
+  const vbSearch = document.getElementById("vocab-browse-search");
+  if (vbSearch) {
+    vbSearch.addEventListener("input", () => {
+      const pos = vbSearch.selectionStart;
+      ui.vocabBrowseQuery = vbSearch.value;
+      ui.vocabBrowsePage = 1;
+      render();
+      const nextEl = document.getElementById("vocab-browse-search");
+      if (nextEl) { nextEl.focus(); nextEl.setSelectionRange(pos, pos); }
+    });
+  }
+  const vbPrev = document.getElementById("btn-vb-prev");
+  if (vbPrev) vbPrev.addEventListener("click", () => { sfx("tap"); ui.vocabBrowsePage--; render(); });
+  const vbNext = document.getElementById("btn-vb-next");
+  if (vbNext) vbNext.addEventListener("click", () => { sfx("tap"); ui.vocabBrowsePage++; render(); });
+  root.querySelectorAll("[data-bstar]").forEach((b) => {
+    b.addEventListener("click", () => { toggleStarVocab(b.dataset.bstar); render(); });
+  });
+  root.querySelectorAll("[data-study-card]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("open");
+      ui.vocabTab = "srs";
+      ui.vocabPracticeAll = true;
+      ui.vocabCardId = b.dataset.studyCard;
+      ui.vocabFlipped = false;
+      render();
+    });
+  });
+  const addMoreVocab = document.getElementById("btn-vocab-add-more");
+  if (addMoreVocab) {
+    addMoreVocab.addEventListener("click", () => {
+      sfx("open");
+      ui.vocabExtraNew += 10;
+      ui.vocabCardId = null;
+      updateBadges();
+      render();
+    });
+  }
+
+  const flipBtn = document.getElementById("btn-fc-flip");
+  if (flipBtn) flipBtn.addEventListener("click", () => { sfx("flip"); ui.vocabFlipped = true; render(); });
+  document.getElementById("btn-fc-skip")?.addEventListener("click", skipCurrentVocab);
+  document.getElementById("btn-fc-skip-front")?.addEventListener("click", skipCurrentVocab);
+
+  bindStudyCardGestures(document.getElementById("active-vocab-card"), {
+    isFlipped: ui.vocabFlipped,
+    onSwipeUp: () => { sfx("flip"); ui.vocabFlipped = true; render(); },
+    onSwipeDown: skipCurrentVocab
+  });
+
+  const practiceAllBtn = document.getElementById("btn-vocab-practice-all");
+  if (practiceAllBtn) {
+    practiceAllBtn.addEventListener("click", () => {
+      sfx("tap");
+      ui.vocabPracticeAll = true;
+      ui.vocabCardId = null;
+      render();
+    });
+  }
+
+  const spWord = document.getElementById("btn-fc-speak-word");
+  if (spWord) {
+    spWord.addEventListener("click", () => {
+      const { card } = pickCurrentVocabCard();
+      if (card) speakVocabCardWord(card);
+    });
+  }
+  document.getElementById("btn-vocab-opts")?.addEventListener("click", () => {
+    sfx("tap");
+    ui.vocabOptsOpen = !ui.vocabOptsOpen;
+    render();
+  });
+  const spEx = document.getElementById("btn-fc-speak-ex");
+  if (spEx) {
+    spEx.addEventListener("click", () => {
+      const { card } = pickCurrentVocabCard();
+      if (card) speakText(card.example);
+    });
+  }
+  const starBtn = document.getElementById("btn-fc-star");
+  if (starBtn) {
+    starBtn.addEventListener("click", () => {
+      const { card } = pickCurrentVocabCard();
+      if (card) { toggleStarVocab(card.id); render(); }
+    });
+  }
+  const fcNote = document.getElementById("fc-note");
+  if (fcNote) {
+    fcNote.addEventListener("input", () => {
+      const { card } = pickCurrentVocabCard();
+      if (card) { state.notes[card.id] = fcNote.value; persistState(state); }
+    });
+  }
+  root.querySelectorAll("[data-rate]").forEach((b) => {
+    b.addEventListener("click", () => rateCurrentVocab(Number(b.dataset.rate)));
+  });
+
+  // Vocab multiple-choice challenge events
+  root.querySelectorAll("[data-cdir]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      ui.challengeDirection = b.dataset.cdir;
+      rebuildVocabChallenge();
+      render();
+    });
+  });
+  root.querySelectorAll("[data-copt]").forEach((b) => {
+    b.addEventListener("click", () => answerVocabChallenge(Number(b.dataset.copt)));
+  });
+  document.getElementById("btn-ch-next")?.addEventListener("click", nextVocabChallenge);
+  document.getElementById("btn-ch-restart")?.addEventListener("click", restartVocabChallenge);
+  document.getElementById("btn-ch-again")?.addEventListener("click", restartVocabChallenge);
+  document.getElementById("btn-ch-to-srs")?.addEventListener("click", () => {
+    sfx("tap");
+    ui.vocabTab = "srs";
+    render();
+  });
+  document.getElementById("btn-ch-speak")?.addEventListener("click", () => {
+    const q = ui.challengeQueue[ui.challengeIndex];
+    if (q?.entry) speakVocabCardWord(q.entry);
+  });
+
+  // Grammar view events
+  root.querySelectorAll("[data-gtab]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      ui.grammarTab = b.dataset.gtab;
+      if (ui.grammarTab === "quiz") rebuildQuizQueue();
+      render();
+    });
+  });
+  const gFlip = document.getElementById("btn-g-flip");
+  if (gFlip) gFlip.addEventListener("click", () => { sfx("flip"); ui.grammarFlipped = true; render(); });
+  document.getElementById("btn-g-skip")?.addEventListener("click", skipCurrentGrammar);
+  document.getElementById("btn-g-skip-front")?.addEventListener("click", skipCurrentGrammar);
+
+  bindStudyCardGestures(document.getElementById("active-grammar-card"), {
+    isFlipped: ui.grammarFlipped,
+    onSwipeUp: () => { sfx("flip"); ui.grammarFlipped = true; render(); },
+    onSwipeDown: skipCurrentGrammar
+  });
+  const gRev = document.getElementById("btn-g-reverse");
+  if (gRev) {
+    gRev.addEventListener("click", () => {
+      sfx("tap");
+      ui.grammarReverse = !ui.grammarReverse;
+      ui.grammarFlipped = false;
+      render();
+    });
+  }
+  const gSpeak = document.getElementById("btn-g-speak");
+  if (gSpeak) {
+    gSpeak.addEventListener("click", () => {
+      const { card } = pickCurrentGrammarCard();
+      if (card?.examples?.[0]) speakText(card.examples[0].jp);
+    });
+  }
+  document.getElementById("btn-grammar-opts")?.addEventListener("click", () => {
+    sfx("tap");
+    ui.grammarOptsOpen = !ui.grammarOptsOpen;
+    render();
+  });
+  const gNote = document.getElementById("g-note");
+  if (gNote) {
+    gNote.addEventListener("input", () => {
+      const { card } = pickCurrentGrammarCard();
+      if (card) { state.notes[card.id] = gNote.value; persistState(state); }
+    });
+  }
+  const gLimit = document.getElementById("grammar-limit-select");
+  if (gLimit) {
+    gLimit.addEventListener("change", () => {
+      state.dailyNewGrammarLimit = Number(gLimit.value);
+      ui.grammarExtraNew = 0;
+      persistState(state);
+      updateBadges();
+      render();
+    });
+  }
+  const gAddMore = document.getElementById("btn-g-add-more");
+  if (gAddMore) {
+    gAddMore.addEventListener("click", () => {
+      sfx("open");
+      ui.grammarExtraNew += 5;
+      ui.grammarCardId = null;
+      updateBadges();
+      render();
+    });
+  }
+  const gListSearch = document.getElementById("grammar-list-search");
+  if (gListSearch) {
+    gListSearch.addEventListener("input", () => {
+      const pos = gListSearch.selectionStart;
+      ui.grammarListQuery = gListSearch.value;
+      render();
+      const nextEl = document.getElementById("grammar-list-search");
+      if (nextEl) { nextEl.focus(); nextEl.setSelectionRange(pos, pos); }
+    });
+  }
+  root.querySelectorAll("[data-grate]").forEach((b) => {
+    b.addEventListener("click", () => rateCurrentGrammar(Number(b.dataset.grate)));
+  });
+  root.querySelectorAll("[data-gselect]").forEach((b) => {
+    b.addEventListener("click", () => { sfx("tap"); ui.grammarSelectedId = b.dataset.gselect; render(); });
+  });
+  root.querySelectorAll("[data-qcat]").forEach((b) => {
+    b.addEventListener("click", () => { sfx("tap"); ui.quizCategory = b.dataset.qcat; rebuildQuizQueue(); render(); });
+  });
+  root.querySelectorAll("[data-qopt]").forEach((b) => {
+    b.addEventListener("click", () => answerQuiz(Number(b.dataset.qopt)));
+  });
+  const qNext = document.getElementById("btn-quiz-next");
+  if (qNext) qNext.addEventListener("click", nextQuiz);
+  document.getElementById("btn-quiz-skip")?.addEventListener("click", nextQuiz);
+
+  // Listening view events + OTP character cells sync
+  root.querySelectorAll("[data-ltrack]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      audioEngine.stop();
+      if (ui.localAudioEl) ui.localAudioEl.pause();
+      ui.listenTrackId = b.dataset.ltrack;
+      ui.listenSentenceIdx = 0;
+      ui.listenDictResult = null;
+      render();
+    });
+  });
+  root.querySelectorAll("[data-sidx]").forEach((card) => {
+    card.addEventListener("click", () => playListeningSentence(Number(card.dataset.sidx)));
+  });
+  root.querySelectorAll("[data-stop-prop]").forEach((el) => {
+    el.addEventListener("click", (e) => e.stopPropagation());
+  });
+  const lPlayAll = document.getElementById("btn-l-play-all");
+  if (lPlayAll) lPlayAll.addEventListener("click", () => playAllListeningFrom(ui.listenSentenceIdx));
+  const lPlayOne = document.getElementById("btn-l-play-one");
+  if (lPlayOne) lPlayOne.addEventListener("click", () => playListeningSentence(ui.listenSentenceIdx));
+  const lStop = document.getElementById("btn-l-stop");
+  if (lStop) lStop.addEventListener("click", () => { audioEngine.stop(); if (ui.localAudioEl) ui.localAudioEl.pause(); });
+  const lLoop = document.getElementById("btn-l-loop");
+  if (lLoop) lLoop.addEventListener("click", () => { sfx("tap"); ui.listenLoop = !ui.listenLoop; render(); });
+  const lRate = document.getElementById("select-l-rate");
+  if (lRate) lRate.addEventListener("change", () => { ui.listenRate = Number(lRate.value); });
+  const lText = document.getElementById("btn-l-text");
+  if (lText) lText.addEventListener("click", () => { sfx("tap"); ui.listenShowText = !ui.listenShowText; render(); });
+  const lCn = document.getElementById("btn-l-cn");
+  if (lCn) lCn.addEventListener("click", () => { sfx("tap"); ui.listenShowCn = !ui.listenShowCn; render(); });
+  const lDict = document.getElementById("btn-l-dict");
+  if (lDict) lDict.addEventListener("click", () => { sfx("tap"); ui.listenDictation = !ui.listenDictation; ui.listenDictResult = null; render(); });
+
+  const otpSlots = document.getElementById("otp-slots");
+  const dictInput = document.getElementById("dict-input");
+  if (otpSlots && dictInput) {
+    otpSlots.addEventListener("click", () => dictInput.focus());
+  }
+  if (dictInput) {
+    dictInput.addEventListener("input", () => {
+      ui.listenDictInput = dictInput.value;
+      if (otpSlots) {
+        const len = Number(otpSlots.dataset.otpLen) || 4;
+        otpSlots.innerHTML = renderOtpCellsHtml(len, ui.listenDictInput);
+      }
+    });
+    dictInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) document.getElementById("btn-dict-check")?.click();
+    });
+  }
+  const dictCheck = document.getElementById("btn-dict-check");
+  if (dictCheck) {
+    dictCheck.addEventListener("click", () => {
+      const track = getActiveListeningTrack();
+      const sent = track.sentences[ui.listenSentenceIdx];
+      const expected = (sent.blank || stripRuby(sent.jp)).replace(/[。、！？\s]/g, "");
+      const got = ui.listenDictInput.trim().replace(/[。、！？\s]/g, "");
+      if (!got) return;
+      const ok = got === expected || (expected.includes(got) && got.length >= Math.max(2, expected.length - 1));
+      sfx(ok ? "success" : "wrong");
+      ui.listenDictResult = ok
+        ? { ok: true, msg: `✓ 听写准确！（答案：${sent.blank || stripRuby(sent.jp)}）` }
+        : { ok: false, msg: `再听一遍试试，已输入 ${got.length} 字` };
+      render();
+    });
+  }
+  const dictReveal = document.getElementById("btn-dict-reveal");
+  if (dictReveal) {
+    dictReveal.addEventListener("click", () => {
+      sfx("flip");
+      const track = getActiveListeningTrack();
+      const sent = track.sentences[ui.listenSentenceIdx];
+      ui.listenDictResult = { ok: true, msg: `答案：${sent.blank || stripRuby(sent.jp)}` };
+      render();
+    });
+  }
+
+  // Shadowing mic recorder
+  const recBtn = document.getElementById("btn-l-record");
+  if (recBtn) {
+    recBtn.addEventListener("click", async () => {
+      if (ui.recording && ui.mediaRecorder) {
+        ui.mediaRecorder.stop();
+        ui.recording = false;
+        render();
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const chunks = [];
+        const mr = new MediaRecorder(stream);
+        mr.ondataavailable = (e) => chunks.push(e.data);
+        mr.onstop = () => {
+          stream.getTracks().forEach((t) => t.stop());
+          const blob = new Blob(chunks, { type: "audio/webm" });
+          if (ui.shadowBlobUrl) URL.revokeObjectURL(ui.shadowBlobUrl);
+          ui.shadowBlobUrl = URL.createObjectURL(blob);
+          sfx("success");
+          toast("跟读录音完成，可直接在上方回放对比！");
+          render();
+        };
+        ui.mediaRecorder = mr;
+        ui.recording = true;
+        mr.start();
+        render();
+      } catch {
+        toast("无法访问麦克风，请检查浏览器权限");
+      }
+    });
+  }
+
+  // Local Audio + Subtitle Import
+  const inAudio = document.getElementById("input-local-audio");
+  if (inAudio) {
+    inAudio.addEventListener("change", () => {
+      const file = inAudio.files?.[0];
+      if (!file) return;
+      if (ui.localAudioUrl) URL.revokeObjectURL(ui.localAudioUrl);
+      ui.localAudioUrl = URL.createObjectURL(file);
+      ui.localAudioEl = new Audio(ui.localAudioUrl);
+      ui.localAudioEl.addEventListener("timeupdate", () => {
+        if (!ui.localTrack || ui.listenTrackId !== ui.localTrack.id) return;
+        const cur = ui.localTrack.sentences[ui.listenSentenceIdx];
+        if (ui.listenLoop && cur && ui.localAudioEl.currentTime >= (cur.end || cur.start + 5)) {
+          ui.localAudioEl.currentTime = cur.start;
+        }
+      });
+      if (!ui.localTrack) {
+        ui.localTrack = {
+          id: "l-local",
+          level: "本地",
+          title: file.name,
+          category: "本地精听",
+          summary: "已加载本地音频，请继续选择对应的 LRC/SRT 字幕文件即可按句切分。",
+          isLocal: true,
+          sentences: [{ speaker: "整段音频", start: 0, end: 9999, jp: "（尚未导入字幕，点击直接播放整段音频）", cn: "" }]
+        };
+      } else {
+        ui.localTrack.title = file.name;
+      }
+      ui.listenTrackId = ui.localTrack.id;
+      sfx("success");
+      toast(`已加载本地音频：${file.name}`);
+      render();
+    });
+  }
+  const inSub = document.getElementById("input-local-sub");
+  if (inSub) {
+    inSub.addEventListener("change", async () => {
+      const file = inSub.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      const cues = parseSubtitle(text, file.name);
+      if (!cues.length) {
+        toast("未能解析字幕时间戳，请确认为标准 LRC 或 SRT 文件");
+        return;
+      }
+      try {
+        const res = await fetch("/api/furigana", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: cues.map((c) => c.jp).join("\n") })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          cues.forEach((c, i) => {
+            if (data.lines?.[i]) {
+              c.kakasiHtml = renderKakasiLines([data.lines[i]]).replace(/^<p>|<\/p>$/g, "");
+            }
+          });
+        }
+      } catch {
+        // plain subtitle fallback
+      }
+      ui.localTrack = {
+        id: "l-local",
+        level: "本地",
+        title: ui.localTrack?.title || file.name,
+        category: "本地字幕精听",
+        summary: `已解析 ${cues.length} 句时间戳字幕并自动标注振假名。`,
+        isLocal: Boolean(ui.localAudioEl),
+        sentences: cues
+      };
+      ui.listenTrackId = ui.localTrack.id;
+      ui.listenSentenceIdx = 0;
+      sfx("success");
+      toast(`已导入 ${cues.length} 句字幕！`);
+      render();
+    });
+  }
+
+  // Reading view events
+  root.querySelectorAll("[data-rmode]").forEach((b) => {
+    b.addEventListener("click", () => { sfx("tap"); ui.readingMode = b.dataset.rmode; render(); });
+  });
+  root.querySelectorAll("[data-rid]").forEach((b) => {
+    b.addEventListener("click", () => { sfx("tap"); ui.readingId = b.dataset.rid; ui.readingAns = null; render(); });
+  });
+  const rCn = document.getElementById("btn-read-cn");
+  if (rCn) rCn.addEventListener("click", () => { sfx("tap"); ui.readingShowCn = !ui.readingShowCn; render(); });
+  const rBk = document.getElementById("btn-read-breakdown");
+  if (rBk) rBk.addEventListener("click", () => { sfx("tap"); ui.readingShowBreakdown = !ui.readingShowBreakdown; render(); });
+  const rSpeak = document.getElementById("btn-read-speak");
+  if (rSpeak) {
+    rSpeak.addEventListener("click", () => {
+      const r = READING_DATA.find((x) => x.id === ui.readingId);
+      if (r) speakText(r.paragraphs.join(" "));
+    });
+  }
+  root.querySelectorAll("[data-ropt]").forEach((b) => {
+    b.addEventListener("click", () => {
+      ui.readingAns = Number(b.dataset.ropt);
+      const r = READING_DATA.find((x) => x.id === ui.readingId);
+      if (r?.question) sfx(ui.readingAns === r.question.answer ? "success" : "wrong");
+      if (r && !state.readingCompleted[r.id]) {
+        state.readingCompleted[r.id] = Date.now();
+        logStudy("reading", 1);
+        persistState(state);
+      }
+      render();
+    });
+  });
+
+  const customInput = document.getElementById("custom-reading-input");
+  if (customInput) customInput.addEventListener("input", () => { ui.customText = customInput.value; });
+  const btnAnnot = document.getElementById("btn-annotate-custom");
+  if (btnAnnot) {
+    btnAnnot.addEventListener("click", async () => {
+      const txt = (ui.customText || "").trim();
+      if (!txt) { toast("请先粘贴一段日语文本"); return; }
+      try {
+        const res = await fetch("/api/furigana", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: txt })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "标注失败");
+        ui.customLinesHtml = renderKakasiLines(data.lines || []);
+        sfx("success");
+        render();
+        toast("已自动标注振り仮名，轻点任意日语词即可查词！");
+      } catch {
+        ui.customLinesHtml = renderSegmentedLines(txt);
+        sfx("success");
+        render();
+        toast("已启用智能分词，轻点任意日语词即可查词！");
+      }
+    });
+  }
+  const btnSpCust = document.getElementById("btn-speak-custom");
+  if (btnSpCust) {
+    btnSpCust.addEventListener("click", () => {
+      const txt = (ui.customText || "").trim().slice(0, 580);
+      if (!txt) { toast("请先输入日语文本"); return; }
+      speakText(txt);
+    });
+  }
+  const btnDemo = document.getElementById("btn-demo-custom");
+  if (btnDemo) {
+    btnDemo.addEventListener("click", () => {
+      ui.customText =
+        "人工知能の進歩が著しい今日、単なる知識の暗記にとどまらず、情報の真偽を冷静に見極める力が不可欠となっている。\n効率を追求するあまり、思考の過程を省くきらいがある現代人こそ、違和感と向き合う姿勢を培うべきではないだろうか。";
+      render();
+      document.getElementById("btn-annotate-custom")?.click();
+    });
+  }
+
+  // Notebook events
+  root.querySelectorAll("[data-nbtab]").forEach((b) => {
+    b.addEventListener("click", () => { sfx("tap"); ui.notebookTab = b.dataset.nbtab; render(); });
+  });
+  root.querySelectorAll("[data-unstar]").forEach((b) => {
+    b.addEventListener("click", () => { toggleStarVocab(b.dataset.unstar); render(); });
+  });
+  const retryWrong = document.getElementById("btn-retry-wrong");
+  if (retryWrong) {
+    retryWrong.addEventListener("click", () => {
+      sfx("open");
+      currentView = "grammar";
+      ui.grammarTab = "quiz";
+      ui.quizCategory = "WRONG";
+      rebuildQuizQueue();
+      render();
+    });
+  }
+  const doCsv = document.getElementById("btn-do-csv-import");
+  if (doCsv) {
+    doCsv.addEventListener("click", () => {
+      const txt = document.getElementById("csv-import-text").value;
+      const items = parseVocabCsv(txt, state.levelFilter === "N2" ? "N2" : "N1");
+      if (!items.length) { toast("未识别到有效词条，请检查逗号或 Tab 分隔格式"); return; }
+      state.customVocab.unshift(...items);
+      items.forEach((it) => { if (!state.starredVocab.includes(it.id)) state.starredVocab.unshift(it.id); });
+      persistState(state);
+      updateBadges();
+      sfx("success");
+      toast(`成功导入 ${items.length} 个词条，已加入背单词 SRS 队列！`);
+      ui.notebookTab = "vocab";
+      render();
+    });
+  }
+  const csvFile = document.getElementById("input-csv-file");
+  if (csvFile) {
+    csvFile.addEventListener("change", async () => {
+      const file = csvFile.files?.[0];
+      if (!file) return;
+      document.getElementById("csv-import-text").value = await file.text();
+    });
+  }
+}
+
+function switchView(view) {
+  sfx("tap");
+  audioEngine.stop();
+  currentView = view;
+  debugCtrl?.log("VIEW", `switch -> ${view}`);
+  if (view === "grammar" && ui.grammarTab === "quiz" && !ui.quizQueue.length) rebuildQuizQueue();
+  render();
+  document.getElementById("app-content")?.scrollTo(0, 0);
+  window.scrollTo(0, 0);
+}
+
+async function loadExtendedVocabCatalog() {
+  if (vocabCatalogLoaded) return;
+  try {
+    const [n2Res, n1Res] = await Promise.all([
+      fetch("/data/vocab_n2.json"),
+      fetch("/data/vocab_n1.json")
+    ]);
+    const [n2, n1] = await Promise.all([
+      n2Res.ok ? n2Res.json() : [],
+      n1Res.ok ? n1Res.json() : []
+    ]);
+    const featuredKeys = new Set(FEATURED_VOCAB.map((v) => `${v.level}|${v.word}|${v.reading}`));
+    extendedVocab = [...n2, ...n1].filter(
+      (v) => !featuredKeys.has(`${v.level}|${v.word}|${v.reading}`)
+    );
+    vocabCatalogLoaded = true;
+    updateBadges();
+    render();
+  } catch {
+    // Graceful fallback to built-in 48 featured cards
+  }
+}
+
+// ===== Global Setup: Dock, Liquid Create, Shortcuts =====
+function initLiquidCreate() {
+  const wrap = document.getElementById("liq-create");
+  const trigger = document.getElementById("btn-liq-trigger");
+  const menu = document.getElementById("liq-menu");
+  const closeBtn = document.getElementById("btn-liq-close");
+  if (!wrap || !trigger || !menu) return;
+
+  const setOpen = (open) => {
+    wrap.classList.toggle("open", open);
+    trigger.setAttribute("aria-expanded", String(open));
+    menu.setAttribute("aria-hidden", String(!open));
+    if (open) sfx("open");
+  };
+
+  trigger.addEventListener("click", () => setOpen(!wrap.classList.contains("open")));
+  closeBtn?.addEventListener("click", () => { sfx("tap"); setOpen(false); });
+
+  document.addEventListener("click", (e) => {
+    if (wrap.classList.contains("open") && !wrap.contains(e.target)) setOpen(false);
+  });
+
+  document.getElementById("btn-liq-save")?.addEventListener("click", () => {
+    const wEl = document.getElementById("liq-word");
+    const rEl = document.getElementById("liq-reading");
+    const mEl = document.getElementById("liq-meaning");
+    const w = wEl.value.trim();
+    if (!w) { toast("请先输入日语单词"); wEl.focus(); return; }
+    addCustomWord(w, rEl.value, mEl.value);
+    wEl.value = "";
+    rEl.value = "";
+    mEl.value = "";
+    setOpen(false);
+    if (currentView === "notebook" || currentView === "dashboard") render();
+  });
+
+  menu.querySelectorAll("[data-liq-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = btn.dataset.liqAct;
+      setOpen(false);
+      if (act === "paste-reading") {
+        ui.readingMode = "custom";
+        switchView("reading");
+      } else if (act === "import-csv") {
+        ui.notebookTab = "import";
+        switchView("notebook");
+      } else if (act === "import-audio") {
+        switchView("listening");
+      }
+    });
+  });
+
+  bindScrubSliders(menu, handleScrubChange);
+}
+
+async function init() {
+  state = await loadPersistedState();
+  applyThemeAndFurigana();
+  updateBadges();
+  loadExtendedVocabCatalog();
+
+  audioEngine.onFallback = () => toast("云端/Edge-TTS 暂不可达，已切换为设备日语声线");
+  audioEngine.onError = (msg) => toast(msg);
+  if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    window.speechSynthesis.addEventListener?.("voiceschanged", populateSystemJapaneseVoices);
+  }
+  setSyncListener(({ status, detail }) => updateCloudSyncBadge(status, detail));
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+
+  // Check backend health (local Python Edge-TTS vs Cloudflare Workers cloud mode)
+  const statusEl = document.getElementById("backend-status");
+  try {
+    const res = await fetch("/api/health");
+    const info = await res.json();
+    if (info.mode === "cloud") {
+      setBackendMode("cloud");
+      audioEngine.cloudMode = true;
+      statusEl.classList.add("ready");
+      statusEl.innerHTML = `<span class="dot"></span><span>云端在线 · 日语语音就绪</span>`;
+    } else {
+      setBackendMode("local");
+      audioEngine.cloudMode = false;
+      statusEl.classList.add("ready");
+      statusEl.innerHTML = `<span class="dot"></span><span>Edge-TTS ${info.tts ? "就绪" : "未装"} · ${info.cacheCount} 缓存</span>`;
+    }
+  } catch {
+    setBackendMode("offline");
+    audioEngine.cloudMode = true;
+    statusEl.classList.add("offline");
+    statusEl.innerHTML = `<span class="dot"></span><span>离线模式</span>`;
+  }
+
+  // Auto-sync on startup if cloud sync key is configured
+  const initSyncCfg = loadSyncConfig();
+  if (initSyncCfg.key && resolveSyncUrl(initSyncCfg)) {
+    updateCloudSyncBadge("syncing", "同步中…");
+    runCloudSync("merge", { silent: true });
+  } else {
+    updateCloudSyncBadge("", "");
+  }
+
+  // Re-sync when returning to tab or regaining network
+  window.addEventListener("online", () => {
+    const cfg = loadSyncConfig();
+    if (cfg.key && resolveSyncUrl(cfg)) runCloudSync("merge", { silent: true });
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && Date.now() - lastAutoSyncAt > 20000) {
+      const cfg = loadSyncConfig();
+      if (cfg.key && resolveSyncUrl(cfg)) runCloudSync("merge", { silent: true });
+    }
+  });
+
+  // Brand home & Floating Bottom Magnification Dock
+  document.getElementById("btn-brand-home")?.addEventListener("click", () => switchView("dashboard"));
+  const dockEl = document.getElementById("main-dock");
+  if (dockEl) {
+    initMagnificationDock(dockEl);
+    dockEl.querySelectorAll(".dock-item").forEach((btn) => {
+      btn.addEventListener("click", () => switchView(btn.dataset.view));
+    });
+  }
+
+  // Liquid Create floating menu
+  initLiquidCreate();
+
+  // Level switcher
+  document.querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setLevelFilter(btn.dataset.level));
+  });
+
+  // Mobile Global Settings Modal (Gear)
+  const mobileSettingsModal = document.getElementById("mobile-settings-modal");
+  document.getElementById("btn-mobile-settings")?.addEventListener("click", openMobileSettingsModal);
+  document.getElementById("btn-close-mobile-settings")?.addEventListener("click", () => { sfx("tap"); closeMobileSettingsModal(); });
+  mobileSettingsModal?.addEventListener("click", (e) => { if (e.target === mobileSettingsModal) closeMobileSettingsModal(); });
+  document.getElementById("toggle-furigana-mobile")?.addEventListener("change", (e) => {
+    sfx("tap");
+    state.showFurigana = e.target.checked;
+    persistState(state);
+    applyThemeAndFurigana();
+  });
+  document.getElementById("btn-ms-sync")?.addEventListener("click", () => {
+    closeMobileSettingsModal();
+    openSyncModal();
+  });
+  document.getElementById("btn-ms-voice")?.addEventListener("click", () => {
+    closeMobileSettingsModal();
+    openVoiceModal();
+  });
+  document.getElementById("btn-ms-theme")?.addEventListener("click", () => {
+    sfx("tap");
+    state.theme = state.theme === "dark" ? "light" : "dark";
+    persistState(state);
+    applyThemeAndFurigana();
+    openMobileSettingsModal();
+    if (currentView === "dashboard") render();
+  });
+
+  // Voice Settings Modal & Furigana & Theme
+  const voiceModal = document.getElementById("voice-modal");
+  document.getElementById("btn-voice-settings")?.addEventListener("click", openVoiceModal);
+  document.getElementById("btn-close-voice")?.addEventListener("click", () => { sfx("tap"); closeVoiceModal(); });
+  voiceModal?.addEventListener("click", (e) => { if (e.target === voiceModal) closeVoiceModal(); });
+
+  document.getElementById("tts-engine-select")?.addEventListener("change", (e) => {
+    sfx("tap");
+    updateTtsConfig({ engine: e.target.value });
+  });
+  document.getElementById("voice-select")?.addEventListener("change", (e) => {
+    sfx("tap");
+    state.voice = e.target.value;
+    persistState(state);
+    toast(`已切换 Edge-TTS 声线：${e.target.selectedOptions[0].text}`);
+  });
+  document.getElementById("tts-system-voice")?.addEventListener("change", (e) => {
+    sfx("tap");
+    updateTtsConfig({ systemVoice: e.target.value });
+  });
+  document.getElementById("tts-custom-url")?.addEventListener("change", (e) => {
+    updateTtsConfig({ customUrl: e.target.value.trim() });
+  });
+  document.getElementById("tts-rate-range")?.addEventListener("input", (e) => {
+    const val = Number(e.target.value);
+    const lbl = document.getElementById("tts-rate-label");
+    if (lbl) lbl.textContent = `${val.toFixed(2)}x`;
+  });
+  document.getElementById("tts-rate-range")?.addEventListener("change", (e) => {
+    sfx("tap");
+    updateTtsConfig({ rate: Number(e.target.value) });
+  });
+  document.getElementById("tts-word-mode")?.addEventListener("change", (e) => {
+    sfx("tap");
+    updateTtsConfig({ wordReadMode: e.target.value });
+  });
+  document.getElementById("tts-auto-word")?.addEventListener("change", (e) => {
+    sfx("tap");
+    updateTtsConfig({ autoSpeakWord: e.target.checked });
+  });
+  document.getElementById("tts-auto-example")?.addEventListener("change", (e) => {
+    sfx("tap");
+    updateTtsConfig({ autoSpeakExample: e.target.checked });
+  });
+  document.getElementById("btn-tts-test")?.addEventListener("click", () => {
+    sfx("tap");
+    speakText("日本語の勉強を続ければ、必ず合格できます。");
+  });
+  document.getElementById("btn-tts-stop")?.addEventListener("click", () => {
+    sfx("tap");
+    audioEngine.stop();
+  });
+
+  document.getElementById("toggle-furigana").addEventListener("change", (e) => {
+    sfx("tap");
+    state.showFurigana = e.target.checked;
+    persistState(state);
+    applyThemeAndFurigana();
+  });
+
+  document.getElementById("btn-theme").addEventListener("click", () => {
+    sfx("tap");
+    state.theme = state.theme === "dark" ? "light" : "dark";
+    persistState(state);
+    applyThemeAndFurigana();
+    if (currentView === "dashboard") render();
+  });
+
+  // Global search
+  const searchInput = document.getElementById("global-search");
+  const triggerSearch = () => {
+    const q = searchInput.value.trim();
+    if (q) openLookup(q);
+  };
+  document.getElementById("btn-search-go").addEventListener("click", triggerSearch);
+  searchInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") triggerSearch();
+  });
+
+  // Desktop mouse text-selection lookup (mobile uses direct tap-to-lookup on segmented tokens to avoid OS selection popups)
+  const appContentEl = document.getElementById("app-content");
+  appContentEl.addEventListener("mouseup", () => {
+    if (window.matchMedia("(pointer: coarse)").matches) return;
+    const selObj = window.getSelection();
+    if (!selObj || selObj.isCollapsed) return;
+    if (selObj.anchorNode && !appContentEl.contains(selObj.anchorNode)) return;
+    const sel = selObj.toString().trim();
+    if (sel.length >= 1 && sel.length <= 16 && /[\u3040-\u30ff\u4e00-\u9fff]/.test(sel)) {
+      openLookup(sel);
+    }
+  });
+
+  // Drawers & Modals (Lookup Sheet: edit query, tap outside to close, drag handle swipe down/up)
+  const lookupDrawer = document.getElementById("lookup-drawer");
+  document.getElementById("btn-close-lookup").addEventListener("click", () => {
+    sfx("tap");
+    closeLookup();
+  });
+  document.getElementById("btn-toggle-lookup-size")?.addEventListener("click", () => {
+    sfx("tap");
+    setLookupExpanded(!lookupDrawer?.classList.contains("expanded"));
+  });
+  document.getElementById("lookup-edit-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const val = document.getElementById("lookup-edit-input")?.value.trim();
+    if (val) openLookup(val);
+  });
+
+  // Tap outside lookup sheet to dismiss (tapping another clickable token switches seamlessly)
+  document.addEventListener("click", (e) => {
+    if (!lookupDrawer || lookupDrawer.classList.contains("hidden")) return;
+    if (lookupDrawer.contains(e.target)) return;
+    if (e.target.closest("[data-sb-debug='1']")) return;
+    if (document.body.classList.contains("sb-dbg-picking")) return;
+    if (e.target.closest("[data-lookup],[data-lookup-word],#global-search,#btn-search-go")) return;
+    closeLookup();
+  });
+
+  // Drag handle & header vertical swipe: swipe down = collapse/close, swipe up = expand, tap handle = toggle
+  const dragZones = [
+    document.getElementById("lookup-drag-handle"),
+    document.getElementById("lookup-drawer-header")
+  ].filter(Boolean);
+  if (dragZones.length && lookupDrawer) {
+    let hStartY = 0;
+    let hLastDy = 0;
+    let hTracking = false;
+    let hIsHandle = false;
+    const resetSheetDrag = () => {
+      lookupDrawer.classList.remove("dragging");
+      lookupDrawer.style.transform = "";
+    };
+    const updateSheetDrag = (dy) => {
+      if (dy > 8) {
+        lookupDrawer.classList.add("dragging");
+        lookupDrawer.style.transform = `translateY(${Math.min(140, dy * 0.7).toFixed(1)}px)`;
+      } else {
+        resetSheetDrag();
+      }
+    };
+    const finishHandle = () => {
+      if (!hTracking) return;
+      hTracking = false;
+      const dy = hLastDy;
+      const wasHandle = hIsHandle;
+      hLastDy = 0;
+      resetSheetDrag();
+      if (dy > 36) {
+        if (lookupDrawer.classList.contains("expanded") && dy < 110) setLookupExpanded(false);
+        else closeLookup();
+      } else if (dy < -36) {
+        setLookupExpanded(true);
+      } else if (wasHandle && Math.abs(dy) < 10) {
+        setLookupExpanded(!lookupDrawer.classList.contains("expanded"));
+      }
+    };
+    for (const zone of dragZones) {
+      const isHandle = zone.id === "lookup-drag-handle";
+      zone.addEventListener("touchstart", (e) => {
+        if (e.touches.length !== 1) return;
+        if (!isHandle && e.target.closest("input,button,a,textarea")) return;
+        hStartY = e.touches[0].clientY;
+        hLastDy = 0;
+        hTracking = true;
+        hIsHandle = isHandle;
+      }, { passive: true });
+      zone.addEventListener("touchmove", (e) => {
+        if (!hTracking || e.touches.length !== 1) return;
+        hLastDy = e.touches[0].clientY - hStartY;
+        if (Math.abs(hLastDy) > 6) {
+          if (e.cancelable) e.preventDefault();
+          updateSheetDrag(hLastDy);
+        }
+      }, { passive: false });
+      zone.addEventListener("touchend", finishHandle, { passive: true });
+      zone.addEventListener("touchcancel", () => { hTracking = false; hLastDy = 0; resetSheetDrag(); }, { passive: true });
+      zone.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        if (!isHandle && e.target.closest("input,button,a,textarea")) return;
+        e.preventDefault();
+        hStartY = e.clientY;
+        hLastDy = 0;
+        hTracking = true;
+        hIsHandle = isHandle;
+        const onMove = (ev) => {
+          hLastDy = ev.clientY - hStartY;
+          updateSheetDrag(hLastDy);
+        };
+        const onUp = () => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          finishHandle();
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
+    }
+  }
+  const modal = document.getElementById("shortcuts-modal");
+  document.getElementById("btn-shortcuts").addEventListener("click", openKeybindModal);
+  document.getElementById("btn-close-shortcuts").addEventListener("click", () => { sfx("tap"); closeKeybindModal(); });
+  modal.addEventListener("click", (e) => { if (e.target === modal) closeKeybindModal(); });
+
+  // Cloud sync modal bindings
+  const syncModal = document.getElementById("sync-modal");
+  const readSyncInputs = () => ({
+    key: document.getElementById("sync-key-input")?.value.trim() || "",
+    endpoint: document.getElementById("sync-endpoint-input")?.value.trim() || ""
+  });
+  document.getElementById("btn-cloud-sync")?.addEventListener("click", openSyncModal);
+  document.getElementById("btn-close-sync")?.addEventListener("click", () => { sfx("tap"); closeSyncModal(); });
+  syncModal?.addEventListener("click", (e) => { if (e.target === syncModal) closeSyncModal(); });
+  document.getElementById("btn-sync-gen")?.addEventListener("click", () => {
+    sfx("tap");
+    const chars = "abcdefghjkmnpqrstuvwxyz23456789";
+    const part = (n) => Array.from({ length: n }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+    const keyInput = document.getElementById("sync-key-input");
+    if (keyInput) keyInput.value = `jp-${part(4)}-${part(4)}`;
+  });
+  document.getElementById("btn-sync-now")?.addEventListener("click", async () => {
+    const cfg = saveSyncConfig({ ...loadSyncConfig(), ...readSyncInputs() });
+    await runCloudSync("merge", { silent: false, cfgOverride: cfg });
+  });
+  document.getElementById("btn-sync-pull")?.addEventListener("click", async () => {
+    const cfg = saveSyncConfig({ ...loadSyncConfig(), ...readSyncInputs() });
+    await runCloudSync("pull", { silent: false, cfgOverride: cfg });
+  });
+  document.getElementById("btn-sync-push")?.addEventListener("click", async () => {
+    const cfg = saveSyncConfig({ ...loadSyncConfig(), ...readSyncInputs() });
+    await runCloudSync("push", { silent: false, cfgOverride: cfg });
+  });
+  document.getElementById("btn-sync-disconnect")?.addEventListener("click", () => {
+    sfx("tap");
+    saveSyncConfig({ key: "", endpoint: "", lastSyncAt: 0 });
+    updateCloudSyncBadge("", "");
+    const keyInput = document.getElementById("sync-key-input");
+    if (keyInput) keyInput.value = "";
+    renderSyncModalStatus("已断开云同步，当前仅保存在本机。");
+    toast("已断开云同步");
+  });
+
+  document.getElementById("btn-kb-preset-default")?.addEventListener("click", () => {
+    state.keybinds = { ...KEYBIND_PRESETS.default };
+    ui.recordingKeyAction = null;
+    persistState(state);
+    sfx("success");
+    renderKeybindModal();
+    render();
+    toast("已恢复默认快捷键（1-4 评分 + N 跳过）");
+  });
+  document.getElementById("btn-kb-preset-lefthand")?.addEventListener("click", () => {
+    state.keybinds = { ...KEYBIND_PRESETS.lefthand };
+    ui.recordingKeyAction = null;
+    persistState(state);
+    sfx("success");
+    renderKeybindModal();
+    render();
+    toast("已切换为左手单手方案（A/S/D/F 评分 + G 跳过 + Q/W 朗读）");
+  });
+
+  // Developer Inspector & AI Feedback Debug Mode
+  debugCtrl = initDebugMode({
+    swVersion: "shaobing-jp-static-v12",
+    toast,
+    getSnapshot: () => {
+      const cfg = getTtsConfig();
+      const syncCfg = loadSyncConfig();
+      const subTab =
+        currentView === "vocab"
+          ? `${ui.vocabTab}${ui.vocabTab === "srs" ? (ui.vocabFlipped ? "/back" : "/front") : ""}`
+          : currentView === "grammar"
+            ? `${ui.grammarTab}${ui.grammarTab === "cards" ? (ui.grammarFlipped ? "/back" : "/front") : ""}`
+            : currentView === "reading"
+              ? ui.readingMode
+              : "";
+      return {
+        view: currentView,
+        subTab,
+        level: state?.levelFilter || "ALL",
+        backendMode: document.getElementById("backend-status")?.textContent?.trim() || "cloud",
+        syncStatus: syncCfg.key ? (document.getElementById("cloud-sync-label")?.textContent?.trim() || "已配置") : "未配置",
+        ttsSummary: `${cfg.engine} · ${cfg.rate.toFixed(2)}x · word=${cfg.wordReadMode}`,
+        studySummary: `词库 ${allVocab().length} · 已学 ${Object.keys(state?.srsVocab || {}).length} · 收藏 ${(state?.starredVocab || []).length}`
+      };
+    }
+  });
+  const dbgMobToggle = document.getElementById("toggle-debug-mode");
+  const dbgDeskToggle = document.getElementById("toggle-debug-mode-desktop");
+  debugCtrl.onStatusChange((on) => {
+    if (dbgMobToggle) dbgMobToggle.checked = on;
+    if (dbgDeskToggle) dbgDeskToggle.checked = on;
+  });
+  dbgMobToggle?.addEventListener("change", (e) => {
+    sfx("tap");
+    debugCtrl.setEnabled(e.target.checked);
+    if (e.target.checked) closeMobileSettingsModal();
+  });
+  dbgDeskToggle?.addEventListener("change", (e) => {
+    sfx("tap");
+    debugCtrl.setEnabled(e.target.checked);
+    if (e.target.checked) closeKeybindModal();
+  });
+
+  // Keyboard shortcuts + Keybind Recorder
+  window.addEventListener("keydown", (e) => {
+    if (e.altKey && e.shiftKey && e.key.toLowerCase() === "d") {
+      e.preventDefault();
+      debugCtrl?.toggle();
+      return;
+    }
+    const modalOpen = !modal.classList.contains("hidden");
+
+    // Keybind recording capture takes top priority
+    if (modalOpen && ui.recordingKeyAction) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        ui.recordingKeyAction = null;
+        renderKeybindModal();
+        return;
+      }
+      const nextKey = normalizeEventKey(e);
+      if (!nextKey) return;
+      if (nextKey === "/" || nextKey === "?") {
+        toast("「/」与「?」为系统保留键，请换一个按键");
+        return;
+      }
+      const binds = getKeybinds();
+      const targetAct = ui.recordingKeyAction;
+      const oldKey = binds[targetAct];
+      const conflictAct = Object.keys(binds).find((a) => a !== targetAct && binds[a] === nextKey);
+      if (conflictAct) {
+        binds[conflictAct] = oldKey;
+        const cName = KEYBIND_META.find((m) => m.action === conflictAct)?.label || conflictAct;
+        toast(`已绑定 ${formatKeyLabel(nextKey)}（并与「${cName}」互换）`);
+      } else {
+        toast(`已绑定按键：${formatKeyLabel(nextKey)}`);
+      }
+      binds[targetAct] = nextKey;
+      state.keybinds = binds;
+      ui.recordingKeyAction = null;
+      persistState(state);
+      sfx("success");
+      renderKeybindModal();
+      render();
+      return;
+    }
+
+    const tag = document.activeElement?.tagName;
+    const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+    if (e.key === "Escape") {
+      closeLookup();
+      document.getElementById("liq-create")?.classList.remove("open");
+      closeKeybindModal();
+      closeSyncModal();
+      closeVoiceModal();
+      closeMobileSettingsModal();
+      if (typing) document.activeElement.blur();
+      return;
+    }
+    const syncModalOpen = syncModal && !syncModal.classList.contains("hidden");
+    const voiceModalOpen = voiceModal && !voiceModal.classList.contains("hidden");
+    const msModalOpen = mobileSettingsModal && !mobileSettingsModal.classList.contains("hidden");
+    if (typing || modalOpen || syncModalOpen || voiceModalOpen || msModalOpen) return;
+
+    if (e.key === "/") {
+      e.preventDefault();
+      searchInput.focus();
+      return;
+    }
+    if (e.key === "?") {
+      e.preventDefault();
+      openKeybindModal();
+      return;
+    }
+
+    const pressed = normalizeEventKey(e);
+    if (!pressed) return;
+    const binds = getKeybinds();
+
+    if (currentView === "vocab" && ui.vocabTab === "srs") {
+      if (pressed === binds.flip) {
+        e.preventDefault();
+        if (!ui.vocabFlipped) { sfx("flip"); ui.vocabFlipped = true; render(); }
+      } else if (pressed === binds.skip) {
+        e.preventDefault();
+        skipCurrentVocab();
+      } else if (ui.vocabFlipped && pressed === binds.rate1) {
+        e.preventDefault();
+        rateCurrentVocab(1);
+      } else if (ui.vocabFlipped && pressed === binds.rate2) {
+        e.preventDefault();
+        rateCurrentVocab(2);
+      } else if (ui.vocabFlipped && pressed === binds.rate3) {
+        e.preventDefault();
+        rateCurrentVocab(3);
+      } else if (ui.vocabFlipped && pressed === binds.rate4) {
+        e.preventDefault();
+        rateCurrentVocab(4);
+      } else if (pressed === binds.speakWord) {
+        e.preventDefault();
+        const { card } = pickCurrentVocabCard();
+        if (card) speakVocabCardWord(card);
+      } else if (pressed === binds.speakExample) {
+        e.preventDefault();
+        const { card } = pickCurrentVocabCard();
+        if (card) speakText(card.example);
+      } else if (pressed === binds.star) {
+        e.preventDefault();
+        const { card } = pickCurrentVocabCard();
+        if (card) { toggleStarVocab(card.id); render(); }
+      }
+    } else if (currentView === "vocab" && ui.vocabTab === "challenge") {
+      if (ui.challengeIndex >= ui.challengeQueue.length) {
+        if (pressed === binds.flip || e.key === "Enter") {
+          e.preventDefault();
+          if (ui.challengeQueue.length) restartVocabChallenge();
+        }
+      } else if (ui.challengeSelected === null) {
+        if (pressed === binds.rate1) { e.preventDefault(); answerVocabChallenge(0); }
+        else if (pressed === binds.rate2) { e.preventDefault(); answerVocabChallenge(1); }
+        else if (pressed === binds.rate3) { e.preventDefault(); answerVocabChallenge(2); }
+        else if (pressed === binds.rate4) { e.preventDefault(); answerVocabChallenge(3); }
+      } else if (pressed === binds.flip || e.key === "Enter") {
+        e.preventDefault();
+        nextVocabChallenge();
+      }
+    } else if (currentView === "grammar") {
+      if (ui.grammarTab === "cards") {
+        if (pressed === binds.flip) {
+          e.preventDefault();
+          if (!ui.grammarFlipped) { sfx("flip"); ui.grammarFlipped = true; render(); }
+        } else if (pressed === binds.skip) {
+          e.preventDefault();
+          skipCurrentGrammar();
+        } else if (ui.grammarFlipped && pressed === binds.rate1) {
+          e.preventDefault();
+          rateCurrentGrammar(1);
+        } else if (ui.grammarFlipped && pressed === binds.rate2) {
+          e.preventDefault();
+          rateCurrentGrammar(2);
+        } else if (ui.grammarFlipped && pressed === binds.rate3) {
+          e.preventDefault();
+          rateCurrentGrammar(3);
+        } else if (ui.grammarFlipped && pressed === binds.rate4) {
+          e.preventDefault();
+          rateCurrentGrammar(4);
+        } else if (pressed === binds.speakWord || pressed === binds.speakExample) {
+          e.preventDefault();
+          document.getElementById("btn-g-speak")?.click();
+        } else if (pressed === binds.reverseGrammar) {
+          e.preventDefault();
+          document.getElementById("btn-g-reverse")?.click();
+        }
+      } else if (ui.grammarTab === "quiz") {
+        if (ui.quizSelectedOpt === null) {
+          if (pressed === binds.rate1) { e.preventDefault(); answerQuiz(0); }
+          else if (pressed === binds.rate2) { e.preventDefault(); answerQuiz(1); }
+          else if (pressed === binds.rate3) { e.preventDefault(); answerQuiz(2); }
+          else if (pressed === binds.rate4) { e.preventDefault(); answerQuiz(3); }
+          else if (pressed === binds.skip) { e.preventDefault(); nextQuiz(); }
+        } else if (pressed === binds.flip || pressed === binds.skip || e.key === "Enter") {
+          e.preventDefault();
+          nextQuiz();
+        }
+      }
+    } else if (currentView === "listening") {
+      const track = getActiveListeningTrack();
+      if (e.code === "Space") {
+        e.preventDefault();
+        playListeningSentence(ui.listenSentenceIdx);
+      } else if (e.key.toLowerCase() === "l") {
+        sfx("tap");
+        ui.listenLoop = !ui.listenLoop;
+        render();
+      } else if (e.key.toLowerCase() === "j") {
+        const next = Math.min(track.sentences.length - 1, ui.listenSentenceIdx + 1);
+        playListeningSentence(next);
+      } else if (e.key.toLowerCase() === "k") {
+        const prev = Math.max(0, ui.listenSentenceIdx - 1);
+        playListeningSentence(prev);
+      }
+    }
+  });
+
+  render();
+}
+
+init();

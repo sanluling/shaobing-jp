@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "shaobing-jp",
+  "main": "worker/index.js",
+  "compatibility_date": "2025-05-01",
+  "assets": {
+    "directory": "./web",
+    "binding": "ASSETS"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "SYNC_KV",
+      "id": "a02b12cf022e40f7abf6273cb8069e93"
+    }
+  ],
+  "routes": [
+    {
+      "pattern": "201914.xyz",
+      "custom_domain": true
+    },
+    {
+      "pattern": "jp.201914.xyz",
+      "custom_domain": true
+    }
+  ]
+}

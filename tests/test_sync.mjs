@@ -1,0 +1,355 @@
+import assert from "node:assert/strict";
+import {
+  mergeLearningStates,
+  resolveSyncUrl,
+  setBackendMode,
+  classifyCardSwipe,
+  resolveTtsConfig,
+  sanitizeJapaneseSpeech,
+  isJapaneseVoiceObj,
+  segmentJapaneseTokens,
+  renderRuby,
+  buildVocabChallengeQuestions,
+  computeNextSrs,
+  resolveStudyFontScale,
+  defaultState
+} from "../web/lib.js";
+import worker from "../worker/index.js";
+import {
+  parseDebugUrlFlag,
+  describeAreaHint,
+  buildElementSelector,
+  computeStyleDiff,
+  formatElementPrompt,
+  formatNotesBundle,
+  formatDiagnosticsReport
+} from "../web/debug.js";
+
+// 1. Test mergeLearningStates conflict resolution
+const local = {
+  _updatedAt: 1000,
+  theme: "light",
+  srsVocab: {
+    w1: { reps: 1, lastReview: 100, dueAt: 500 },
+    w2: { reps: 3, lastReview: 900, dueAt: 2000 }
+  },
+  dailyLog: { "2026-12-14": { vocab: 25, grammar: 2, quiz: 0, listen: 1, reading: 0 } },
+  dailyNewSeen: { "2026-12-14": { vocab: ["w1"], grammar: ["g1"] } },
+  starredVocab: ["w1", "w2"],
+  customVocab: [{ id: "c1", word: "払拭", reading: "ふっしょく" }],
+  notes: { w1: "local note" }
+};
+const remote = {
+  _updatedAt: 2000,
+  theme: "dark",
+  srsVocab: {
+    w1: { reps: 2, lastReview: 800, dueAt: 1800 },
+    w3: { reps: 1, lastReview: 700, dueAt: 1500 }
+  },
+  dailyLog: { "2026-12-14": { vocab: 10, grammar: 8, quiz: 5, listen: 0, reading: 1 } },
+  dailyNewSeen: { "2026-12-14": { vocab: ["w1", "w3"], grammar: [] } },
+  starredVocab: ["w2", "w3"],
+  customVocab: [{ id: "c2", word: "網羅", reading: "もうら" }],
+  notes: { w1: "remote newer note", w3: "added on phone" }
+};
+
+const merged = mergeLearningStates(local, remote);
+assert.equal(merged.theme, "dark", "newer remote setting wins");
+assert.equal(merged.srsVocab.w1.reps, 2, "newer remote SRS wins");
+assert.equal(merged.srsVocab.w2.reps, 3, "newer local SRS preserved");
+assert.equal(merged.srsVocab.w3.reps, 1, "remote-only SRS kept");
+assert.equal(merged.dailyLog["2026-12-14"].vocab, 25, "dailyLog takes max");
+assert.equal(merged.dailyLog["2026-12-14"].grammar, 8, "dailyLog takes max");
+assert.deepEqual(merged.dailyNewSeen["2026-12-14"].vocab.sort(), ["w1", "w3"]);
+assert.deepEqual(merged.starredVocab.sort(), ["w1", "w2", "w3"]);
+assert.equal(merged.customVocab.length, 2);
+assert.equal(merged.notes.w1, "remote newer note");
+assert.equal(merged.notes.w3, "added on phone");
+
+// 2. Test resolveSyncUrl for cloud vs local desktop
+setBackendMode("cloud");
+assert.equal(resolveSyncUrl({ endpoint: "" }), "/api/sync");
+setBackendMode("local");
+assert.equal(resolveSyncUrl({ endpoint: "" }), "");
+assert.equal(resolveSyncUrl({ endpoint: "https://shaobing-jp.example.workers.dev/" }), "https://shaobing-jp.example.workers.dev/api/sync");
+
+// 3. Test Cloudflare Worker fetch handler with mock KV + ASSETS
+const kvStore = new Map();
+const env = {
+  SYNC_KV: {
+    async get(k, type) {
+      const v = kvStore.get(k);
+      if (v === undefined) return null;
+      return type === "json" ? JSON.parse(v) : v;
+    },
+    async put(k, v) {
+      kvStore.set(k, v);
+    }
+  },
+  ASSETS: {
+    async fetch(req) {
+      return new Response(`ASSET:${new URL(req.url).pathname}`, { status: 200 });
+    }
+  }
+};
+
+// Health check
+let res = await worker.fetch(new Request("https://app.test/api/health"), env);
+assert.equal(res.status, 200);
+const health = await res.json();
+assert.equal(health.mode, "cloud");
+assert.equal(health.sync, true);
+
+// CORS preflight
+res = await worker.fetch(new Request("https://app.test/api/sync", { method: "OPTIONS" }), env);
+assert.equal(res.status, 204);
+assert.equal(res.headers.get("Access-Control-Allow-Origin"), "*");
+
+// Short key rejected
+res = await worker.fetch(new Request("https://app.test/api/sync", { headers: { "X-Sync-Key": "12" } }), env);
+assert.equal(res.status, 400);
+
+// Empty read for valid key
+res = await worker.fetch(new Request("https://app.test/api/sync", { headers: { "X-Sync-Key": "alice-jp-2026" } }), env);
+assert.equal(res.status, 200);
+assert.equal((await res.json()).exists, false);
+
+// Write & read back
+res = await worker.fetch(
+  new Request("https://app.test/api/sync", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "X-Sync-Key": "alice-jp-2026" },
+    body: JSON.stringify({ state: merged })
+  }),
+  env
+);
+assert.equal(res.status, 200);
+assert.equal((await res.json()).ok, true);
+
+res = await worker.fetch(new Request("https://app.test/api/sync", { headers: { "X-Sync-Key": "alice-jp-2026" } }), env);
+const pulled = await res.json();
+assert.equal(pulled.exists, true);
+assert.equal(pulled.state.srsVocab.w2.reps, 3);
+
+// Different key is isolated
+res = await worker.fetch(new Request("https://app.test/api/sync", { headers: { "X-Sync-Key": "bob-jp-2026" } }), env);
+assert.equal((await res.json()).exists, false);
+
+// Static fallback
+res = await worker.fetch(new Request("https://app.test/index.html"), env);
+assert.equal(await res.text(), "ASSET:/index.html");
+
+// 4. Test mobile vertical swipe gesture classification (up = reveal, down = skip)
+assert.equal(classifyCardSwipe(10, -70), "up", "vertical up swipe triggers show answer");
+assert.equal(classifyCardSwipe(-12, 65), "down", "vertical down swipe triggers skip");
+assert.equal(classifyCardSwipe(5, -30), null, "below threshold ignored");
+assert.equal(classifyCardSwipe(80, -40), null, "horizontal drag ignored");
+
+// 5. Test TTS config normalization, Japanese text sanitization, and voice filtering
+assert.equal(resolveTtsConfig({ rate: 2.5, engine: "invalid" }).rate, 1.5);
+assert.equal(resolveTtsConfig({ rate: 0.2 }).rate, 0.6);
+assert.equal(resolveTtsConfig({}).wordReadMode, "reading");
+assert.equal(sanitizeJapaneseSpeech("{勉強|べんきょう}する（中文注释）"), "勉強する");
+assert.equal(sanitizeJapaneseSpeech("～に際して（にさいして）"), "～に際して（にさいして）");
+assert.equal(isJapaneseVoiceObj({ lang: "ja-JP", name: "Kyoko" }), true);
+assert.equal(isJapaneseVoiceObj({ lang: "zh-CN", name: "Tingting" }), false);
+
+// Worker /api/tts rejects empty text cleanly
+res = await worker.fetch(
+  new Request("https://app.test/api/tts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text: "   " })
+  }),
+  env
+);
+assert.equal(res.status, 400);
+
+// 6. Test Japanese tap-to-lookup tokenizer and XSS-safe renderRuby
+const toks = segmentJapaneseTokens("リモートワークの普及により、効率が上がる。");
+const lookupWords = toks.filter((t) => t.lookup).map((t) => t.text);
+assert.ok(lookupWords.includes("リモートワーク"), "katakana compound kept clickable");
+assert.ok(lookupWords.includes("普及"), "kanji noun clickable");
+assert.ok(!lookupWords.includes("の"), "single particle excluded");
+assert.ok(!lookupWords.includes("、"), "punctuation excluded");
+const rubyHtml = renderRuby("{把握|はあく}する<script>", true);
+assert.ok(rubyHtml.includes('data-lookup="把握"'), "ruby compound stays intact");
+assert.ok(rubyHtml.includes('data-lookup="する"'), "plain Japanese words become clickable");
+assert.ok(!rubyHtml.includes("<script>"), "HTML escaped safely");
+
+// 7. Vocab multiple-choice challenge generator (studied words only)
+const makeWord = (n) => ({
+  id: `w${n}`,
+  level: n % 2 ? "N2" : "N1",
+  word: `単語${n}`,
+  reading: `たんご${n}`,
+  meaning: `释义${n}`
+});
+const studiedPool = Array.from({ length: 12 }, (_, i) => makeWord(i + 1));
+const distractorPool = Array.from({ length: 30 }, (_, i) => makeWord(i + 1));
+const lcg = (seed) => () => {
+  seed = (seed * 1664525 + 1013904223) % 4294967296;
+  return seed / 4294967296;
+};
+
+const jpQs = buildVocabChallengeQuestions({
+  studied: studiedPool, distractorPool, direction: "jp2cn", count: 10, rng: lcg(42)
+});
+assert.equal(jpQs.length, 10, "round capped at 10 questions");
+assert.equal(new Set(jpQs.map((q) => q.wordId)).size, 10, "no duplicate words within one round");
+for (const q of jpQs) {
+  assert.equal(q.dir, "jp2cn");
+  assert.equal(q.prompt, q.entry.word);
+  assert.equal(q.options.length, 4);
+  assert.equal(new Set(q.options).size, 4, "options are unique");
+  assert.equal(q.options[q.answerIdx], q.entry.meaning, "correct meaning sits at answerIdx");
+  assert.ok(studiedPool.some((w) => w.id === q.wordId), "only studied words are quizzed");
+}
+
+const cnQs = buildVocabChallengeQuestions({
+  studied: studiedPool, distractorPool, direction: "cn2jp", count: 5, rng: lcg(7)
+});
+assert.equal(cnQs.length, 5);
+for (const q of cnQs) {
+  assert.equal(q.dir, "cn2jp");
+  assert.equal(q.prompt, q.entry.meaning);
+  assert.equal(q.options.length, 4);
+  assert.equal(new Set(q.options).size, 4);
+  assert.equal(q.options[q.answerIdx], q.entry.word, "correct word sits at answerIdx");
+}
+
+const mixQs = buildVocabChallengeQuestions({
+  studied: studiedPool, distractorPool, direction: "mix", count: 10, rng: lcg(99)
+});
+assert.equal(mixQs.filter((q) => q.dir === "jp2cn").length, 5, "mix balances 5 jp2cn / 5 cn2jp");
+assert.equal(mixQs.filter((q) => q.dir === "cn2jp").length, 5);
+for (const q of mixQs) {
+  const field = q.dir === "jp2cn" ? "meaning" : "word";
+  assert.equal(q.options[q.answerIdx], q.entry[field], "answer aligns with question direction");
+}
+
+// Fewer studied words than round size: all of them are used
+const smallQs = buildVocabChallengeQuestions({
+  studied: studiedPool.slice(0, 3), distractorPool, direction: "mix", count: 10, rng: lcg(3)
+});
+assert.equal(smallQs.length, 3);
+
+// Not enough distractors: graceful degrade, correct answer still present
+const tinyQs = buildVocabChallengeQuestions({
+  studied: [studiedPool[0]], distractorPool: [studiedPool[0], studiedPool[1]], direction: "jp2cn", count: 10, rng: lcg(1)
+});
+assert.equal(tinyQs.length, 1);
+assert.equal(tinyQs[0].options.length, 2);
+assert.equal(tinyQs[0].options[tinyQs[0].answerIdx], studiedPool[0].meaning);
+
+// Empty input / invalid direction fallback
+assert.deepEqual(buildVocabChallengeQuestions({ studied: [], distractorPool }), []);
+assert.deepEqual(buildVocabChallengeQuestions(), []);
+const fallbackQs = buildVocabChallengeQuestions({
+  studied: studiedPool, distractorPool, direction: "weird", count: 4, rng: lcg(5)
+});
+assert.equal(fallbackQs.length, 4);
+assert.equal(fallbackQs.filter((q) => q.dir === "jp2cn").length, 2);
+
+// 8. Wrong challenge answer updates SRS as "生疏" (quality 1)
+const lapse = computeNextSrs(
+  { ease: 2.5, reps: 3, intervalDays: 12, dueAt: 0, lastReviewedAt: 0, lapses: 0 },
+  1,
+  10000
+);
+assert.equal(lapse.reps, 0, "wrong challenge answer resets reps like typing Again");
+assert.equal(lapse.dueAt, 10000 + 10 * 60 * 1000, "wrong answer reschedules 10 minutes later");
+assert.equal(lapse.lapses, 1);
+
+// 9. Study card appearance settings (font scale clamp + cloud merge)
+const defStyle = defaultState();
+assert.equal(defStyle.studyFontScale, 100, "default study font scale is 100%");
+assert.equal(defStyle.studyBold, false, "bold toggle defaults to off");
+assert.equal(resolveStudyFontScale(undefined), 100);
+assert.equal(resolveStudyFontScale("abc"), 100);
+assert.equal(resolveStudyFontScale(20), 80, "font scale clamps to min 80");
+assert.equal(resolveStudyFontScale(999), 150, "font scale clamps to max 150");
+assert.equal(resolveStudyFontScale(123.6), 124, "font scale rounds to integer");
+assert.equal(resolveStudyFontScale("115"), 115);
+
+const mergedStyle = mergeLearningStates(
+  { _updatedAt: 1000, studyFontScale: 130, studyBold: true },
+  { _updatedAt: 2000, studyFontScale: 90, studyBold: false }
+);
+assert.equal(mergedStyle.studyFontScale, 90, "newer remote font scale wins");
+assert.equal(mergedStyle.studyBold, false, "newer remote bold toggle wins");
+
+const legacyMerged = mergeLearningStates({ _updatedAt: 3000 }, { _updatedAt: 1000 });
+assert.equal(legacyMerged.studyFontScale, 100, "legacy state without style fields gets defaults");
+assert.equal(legacyMerged.studyBold, false);
+
+const clampedMerged = mergeLearningStates(
+  { _updatedAt: 5000, studyFontScale: 300, studyBold: true },
+  { _updatedAt: 1000 }
+);
+assert.equal(clampedMerged.studyFontScale, 150, "out-of-range synced scale is clamped");
+assert.equal(clampedMerged.studyBold, true, "newer local bold toggle preserved");
+
+// 10. Developer Inspector & AI Feedback Debug Mode helpers
+assert.equal(parseDebugUrlFlag("?debug=1"), true);
+assert.equal(parseDebugUrlFlag("?foo=bar&debug=true"), true);
+assert.equal(parseDebugUrlFlag("?debug=0"), false);
+assert.equal(parseDebugUrlFlag("?foo=bar"), null);
+assert.equal(describeAreaHint("#active-vocab-card > .fc-word"), "背词 SRS 卡片");
+assert.equal(describeAreaHint(".topbar > .search-box"), "顶部工具栏");
+
+const mockCard = { tagName: "DIV", id: "active-vocab-card", classList: ["flashcard", "active"] };
+const mockWord = {
+  tagName: "DIV",
+  id: "",
+  classList: ["fc-word", "swiping"],
+  parentElement: mockCard,
+  children: []
+};
+mockCard.children = [mockWord];
+assert.equal(buildElementSelector(mockWord), "#active-vocab-card > div.fc-word");
+
+const diffs = computeStyleDiff(
+  { fontSize: "46px", padding: "24px", opacity: "1" },
+  { fontSize: "38px", padding: "24px", opacity: "0.7" }
+);
+assert.deepEqual(diffs, [
+  { prop: "font-size", from: "46px", to: "38px" },
+  { prop: "opacity", from: "1", to: "0.7" }
+]);
+
+const singleMd = formatElementPrompt(
+  {
+    selector: "#active-vocab-card > div.fc-word",
+    rect: { x: 12.4, y: 209.6, w: 366, h: 80 },
+    text: "見直す",
+    computedSummary: "font-size: 46px; padding: 24px",
+    styleDiffs: diffs,
+    note: "字号再小一点"
+  },
+  { view: "vocab", subTab: "srs/front", width: 390, height: 844, dpr: 2, swVersion: "shaobing-jp-static-v12" }
+);
+assert.ok(singleMd.includes("#active-vocab-card > div.fc-word"));
+assert.ok(singleMd.includes("390×844"));
+assert.ok(singleMd.includes("`font-size`: `46px` → `38px`"));
+assert.ok(singleMd.includes("字号再小一点"));
+
+const bundleMd = formatNotesBundle(
+  [
+    { selector: "#active-vocab-card", note: "卡片往上挪 12px", styleDiffs: [{ prop: "margin-top", from: "16px", to: "4px" }] },
+    { selector: "#btn-mobile-settings", note: "图标稍微大一点" }
+  ],
+  { view: "vocab", width: 390, height: 844, swVersion: "shaobing-jp-static-v12" }
+);
+assert.ok(bundleMd.includes("共 2 处"));
+assert.ok(bundleMd.includes("1. 背词 SRS 卡片"));
+assert.ok(bundleMd.includes("2. 顶栏齿轮设置按钮"));
+
+const diagMd = formatDiagnosticsReport(
+  { view: "vocab", level: "N2", viewport: "390×844", dpr: 2, swVersion: "shaobing-jp-static-v12" },
+  [{ time: "20:35:00", tag: "SWIPE", msg: "dx=2 dy=-88 -> up" }]
+);
+assert.ok(diagMd.includes("[SWIPE]"));
+assert.ok(diagMd.includes("dx=2 dy=-88 -> up"));
+
+console.log("CLOUD_SYNC_TESTS_OK");

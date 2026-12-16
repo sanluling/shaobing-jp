@@ -1,0 +1,27 @@
+# Python virtual environments & cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local build & distribution artifacts
+dist/
+build/
+
+# Wrangler & Node
+.wrangler/
+node_modules/
+
+# Local user learning progress & generated TTS cache
+data/user_state.json
+data/tts_cache/
+
+# Environment & secrets
+.env
+.env.*
+.dev.vars
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
