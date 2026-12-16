@@ -173,7 +173,7 @@ export function formatNotesBundle(notes = [], ctx = {}) {
   const vp = ctx.viewport || `${ctx.width || 0}×${ctx.height || 0}`;
   const mode = (ctx.width || 0) <= 760 ? "移动端" : "桌面端";
   const lines = [
-    `## 🛠 烧饼日语页面修改清单（共 ${notes.length} 处）`,
+    `## 🛠 新宁日语页面修改清单（共 ${notes.length} 处）`,
     `> 视口 \`${vp}\` (${mode}) · 当前视图 \`${ctx.view || "unknown"}\` · 缓存 \`${ctx.swVersion || "v10"}\``,
     ""
   ];
@@ -196,7 +196,7 @@ export function formatNotesBundle(notes = [], ctx = {}) {
 
 export function formatDiagnosticsReport(snapshot = {}, logs = []) {
   const lines = [
-    `## 🩺 烧饼日语运行态诊断报告`,
+    `## 🩺 新宁日语运行态诊断报告`,
     `- **视图 / 级别**：\`${snapshot.view || "-"}\` ${snapshot.subTab ? `(${snapshot.subTab})` : ""} / \`${snapshot.level || "-"}\``,
     `- **视口 / DPR**：\`${snapshot.viewport || "-"}\` (DPR ${snapshot.dpr || 1})`,
     `- **PWA / 后端**：\`${snapshot.swVersion || "-"}\` · ${snapshot.backendMode || "cloud"}`,

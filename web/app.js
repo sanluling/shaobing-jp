@@ -12,6 +12,8 @@ import {
   previewIntervalLabel,
   buildDailySrsQueue,
   buildVocabChallengeQuestions,
+  recordChallengeResult,
+  isThreeConsecutiveCorrect,
   todayKey,
   audioEngine,
   resolveTtsConfig,
@@ -77,11 +79,14 @@ const ui = {
   vocabDeferredIds: [],
   vocabOptsOpen: false,
   challengeDirection: "mix", // mix | jp2cn | cn2jp
+  challengeStatusFilter: "studied", // studied | learning | mastered | starred | new | remembered | ALL
+  challengeFreqFilter: "ALL", // ALL | 精讲 | 高频 | 中频 | 低频
   challengeQueue: [],
   challengeIndex: 0,
   challengeSelected: null,
   challengeCorrectCount: 0,
   challengeWrongEntries: [],
+  challengeActionDoneIds: {},
   grammarTab: "cards", // cards | list | quiz
   grammarListQuery: "",
   grammarExtraNew: 0,
@@ -418,7 +423,14 @@ function getVocabPoolByFilters() {
 
 function getVocabDailyQueue() {
   const limit = (state.dailyNewVocabLimit ?? 20) + ui.vocabExtraNew;
-  const info = buildDailySrsQueue(getVocabPoolByFilters(), state.srsVocab, getSeenToday("vocab"), limit);
+  const info = buildDailySrsQueue(
+    getVocabPoolByFilters(),
+    state.srsVocab,
+    getSeenToday("vocab"),
+    limit,
+    Date.now(),
+    state.rememberedVocab
+  );
   info.queue = reorderWithDeferred(info.queue, ui.vocabDeferredIds);
   return info;
 }
@@ -430,10 +442,63 @@ function getGrammarDailyQueue() {
   return info;
 }
 
-// Words already reviewed at least once (have an SRS record), respecting N2/N1 level filter
-function getStudiedChallengeVocab() {
+function isRememberedVocab(id) {
+  return Array.isArray(state?.rememberedVocab) && state.rememberedVocab.includes(id);
+}
+
+function setVocabRemembered(id, next, { resetAsAgain = false } = {}) {
+  if (!id || !state) return;
+  const list = Array.isArray(state.rememberedVocab) ? [...state.rememberedVocab] : [];
+  const idx = list.indexOf(id);
+  if (next) {
+    if (idx === -1) list.unshift(id);
+    state.rememberedVocab = list;
+    if (ui.vocabCardId === id) {
+      ui.vocabCardId = null;
+      ui.vocabFlipped = false;
+    }
+    sfx("success");
+    toast("已纳入「已记住」，不再进入 SRS 刷卡");
+  } else {
+    if (idx >= 0) list.splice(idx, 1);
+    state.rememberedVocab = list;
+    if (resetAsAgain) {
+      state.srsVocab[id] = computeNextSrs(state.srsVocab[id], 1);
+      sfx("tap");
+      toast("已移出「已记住」并按「生疏」排回 SRS 复习");
+    } else {
+      sfx("tap");
+      toast("已移出「已记住」，重新参与 SRS 刷卡");
+    }
+  }
+  persistState(state);
+  updateBadges();
+}
+
+function filterVocabList(items, { status = "ALL", freq = "ALL" } = {}) {
+  let pool = filteredByLevel(items);
+  if (freq === "精讲") pool = pool.filter((v) => v.featured || v.custom);
+  else if (freq !== "ALL") pool = pool.filter((v) => v.freq === freq);
+
   const srs = state?.srsVocab || {};
-  return filteredByLevel(allVocab()).filter((v) => srs[v.id]);
+  const remSet = new Set(state?.rememberedVocab || []);
+  const starSet = new Set(state?.starredVocab || []);
+
+  if (status === "studied") return pool.filter((v) => srs[v.id] && !remSet.has(v.id));
+  if (status === "remembered") return pool.filter((v) => remSet.has(v.id));
+  if (status === "starred") return pool.filter((v) => starSet.has(v.id));
+  if (status === "new") return pool.filter((v) => !srs[v.id] && !remSet.has(v.id));
+  if (status === "learning") return pool.filter((v) => srs[v.id] && (srs[v.id].reps || 0) < 2 && !remSet.has(v.id));
+  if (status === "mastered") return pool.filter((v) => srs[v.id] && (srs[v.id].reps || 0) >= 2 && !remSet.has(v.id));
+  return pool;
+}
+
+// Words matching selected challenge status + frequency + N2/N1 level filter
+function getStudiedChallengeVocab() {
+  return filterVocabList(allVocab(), {
+    status: ui.challengeStatusFilter || "studied",
+    freq: ui.challengeFreqFilter || "ALL"
+  });
 }
 
 function rebuildVocabChallenge() {
@@ -448,6 +513,7 @@ function rebuildVocabChallenge() {
   ui.challengeSelected = null;
   ui.challengeCorrectCount = 0;
   ui.challengeWrongEntries = [];
+  ui.challengeActionDoneIds = {};
 }
 
 function filteredByLevel(items) {
@@ -1047,8 +1113,10 @@ function renderStudyStyleControlsHtml() {
 
 function pickCurrentVocabCard() {
   const info = getVocabDailyQueue();
+  const remSet = new Set(state.rememberedVocab || []);
+  const practicePool = getVocabPoolByFilters().filter((v) => !remSet.has(v.id));
   const activePool = ui.vocabPracticeAll
-    ? reorderWithDeferred(getVocabPoolByFilters(), ui.vocabDeferredIds)
+    ? reorderWithDeferred(practicePool, ui.vocabDeferredIds)
     : info.queue;
   if (!activePool.length) return { card: null, upcoming: [], ...info };
   let idx = activePool.findIndex((v) => v.id === ui.vocabCardId);
@@ -1063,6 +1131,7 @@ function pickCurrentVocabCard() {
 }
 
 function getVocabMastery(id) {
+  if (isRememberedVocab(id)) return { key: "remembered", label: "已记住", cls: "remembered" };
   const s = state.srsVocab[id];
   if (!s) return { key: "new", label: "未学", cls: "neutral" };
   if ((s.reps || 0) >= 2) return { key: "mastered", label: "已掌握", cls: "good" };
@@ -1115,6 +1184,7 @@ function renderVocabBrowseHtml() {
           ["new", "未学"],
           ["learning", "学习中"],
           ["mastered", "已掌握"],
+          ["remembered", "已记住"],
           ["starred", "已收藏生词"]
         ]
           .map(([k, lbl]) => `<option value="${k}" ${ui.vocabBrowseStatus === k ? "selected" : ""}>${lbl}</option>`)
@@ -1153,7 +1223,8 @@ function renderVocabBrowseHtml() {
                       <span class="pill ${m.cls}">${m.label}</span>
                       <button class="btn-tts-sm" data-speak="${escapeHtml(v.word)}" title="朗读">🔊</button>
                       <button class="btn-ghost-sm" data-bstar="${v.id}">${starred ? "★" : "☆"}</button>
-                      <button class="btn-ghost-sm" data-study-card="${v.id}">刷卡</button>
+                      <button class="btn-ghost-sm" data-bremember="${v.id}" title="${m.key === "remembered" ? "移出已记住并恢复 SRS" : "纳入已记住，不再进入 SRS 刷卡"}">${m.key === "remembered" ? "取消记住" : "已记住"}</button>
+                      ${m.key === "remembered" ? "" : `<button class="btn-ghost-sm" data-study-card="${v.id}">刷卡</button>`}
                     </div>
                   </div>
                 `;
@@ -1348,18 +1419,73 @@ function challengeDirButtonsHtml() {
     .join("");
 }
 
+function challengeFilterBarHtml() {
+  const statusOptions = [
+    ["studied", "全部已学（不含已记住）"],
+    ["learning", "学习中"],
+    ["mastered", "已掌握"],
+    ["starred", "已收藏生词"],
+    ["new", "未学新词"],
+    ["remembered", "已记住"],
+    ["ALL", "全部词库"]
+  ];
+  const freqOptions = [
+    ["ALL", "全部词频"],
+    ["精讲", "★ 高频精讲"],
+    ["高频", "高频词"],
+    ["中频", "中频词"],
+    ["低频", "低频词"]
+  ];
+  return `
+    <div class="row-gap challenge-filter-row">
+      <select id="challenge-status-select" class="select-sm" title="按掌握状态筛选挑战词库">
+        ${statusOptions
+          .map(([k, lbl]) => `<option value="${k}" ${ui.challengeStatusFilter === k ? "selected" : ""}>${lbl}</option>`)
+          .join("")}
+      </select>
+      <select id="challenge-freq-select" class="select-sm" title="按词频筛选挑战词库">
+        ${freqOptions
+          .map(([k, lbl]) => `<option value="${k}" ${ui.challengeFreqFilter === k ? "selected" : ""}>${lbl}</option>`)
+          .join("")}
+      </select>
+    </div>
+  `;
+}
+
 function renderVocabChallenge() {
   const studied = getStudiedChallengeVocab();
+  const dirBtns = challengeDirButtonsHtml();
+  const filterBar = challengeFilterBarHtml();
+
   if (!studied.length) {
     const scope = state.levelFilter === "ALL" ? "N2 / N1" : state.levelFilter;
+    const statusLabelMap = {
+      studied: "已学词（不含已记住）",
+      learning: "学习中词条",
+      mastered: "已掌握词条",
+      starred: "已收藏生词",
+      new: "未学新词",
+      remembered: "已记住词条",
+      ALL: "词库"
+    };
+    const emptyName = statusLabelMap[ui.challengeStatusFilter] || "词条";
     return `
       <div class="quiz-card challenge-card">
+        <div class="stage-toolbar challenge-bar">
+          <div class="row-gap challenge-dir-group">${dirBtns}</div>
+          ${filterBar}
+        </div>
         <div class="card challenge-empty">
           <div class="challenge-empty-mark">✎</div>
-          <h2 class="shiny-text" style="margin:0 0 8px;font-size:22px;">还没有评过分的词</h2>
-          <p class="muted">先去「艾宾浩斯 SRS 刷卡」里刷几个 ${escapeHtml(scope)} 词并评分，评过分的词会自动出现在这里，供你四选一挑战。</p>
-          <div class="row-gap" style="justify-content:center;margin-top:16px;">
-            <button class="btn primary" data-ctab="srs">去 SRS 刷卡 →</button>
+          <h2 class="shiny-text" style="margin:0 0 8px;font-size:22px;">当前「${escapeHtml(emptyName)}」暂无词条</h2>
+          <p class="muted">${
+            ui.challengeStatusFilter === "remembered"
+              ? "在选择题挑战中对同一个词连续答对 3 次，或在词库总览手动标记，即可把词纳入「已记住」并在这里单独调出抽查。"
+              : `当前 ${escapeHtml(scope)} 筛选下暂无可考的${escapeHtml(emptyName)}。你可以切换到「未学新词 / 全部词库」直接挑战，或先去 SRS 刷卡。`
+          }</p>
+          <div class="row-gap" style="justify-content:center;margin-top:16px;flex-wrap:wrap;">
+            ${ui.challengeStatusFilter !== "new" ? `<button class="btn primary" id="btn-ch-try-new">直接挑战未学新词</button>` : ""}
+            <button class="btn soft" data-ctab="srs">去 SRS 刷卡 →</button>
           </div>
         </div>
       </div>
@@ -1377,13 +1503,15 @@ function renderVocabChallenge() {
   const answered = selected !== null;
   const isCorrect = answered && selected === q.answerIdx;
   const isLast = ui.challengeIndex === total - 1;
-
-  const dirBtns = challengeDirButtonsHtml();
+  const isRemembered = isRememberedVocab(entry.id);
+  const threeStreak = isThreeConsecutiveCorrect(state.challengeHistory, entry.id);
+  const actionDone = ui.challengeActionDoneIds?.[entry.id];
 
   return `
     <div class="quiz-card challenge-card">
       <div class="stage-toolbar challenge-bar">
         <div class="row-gap challenge-dir-group">${dirBtns}</div>
+        ${filterBar}
         <div class="row-gap challenge-meta-row">
           <span class="muted tabular challenge-progress">第 <strong>${ui.challengeIndex + 1}</strong> / ${total} 题 · 答对 <strong>${ui.challengeCorrectCount}</strong></span>
           <button class="btn soft challenge-restart" id="btn-ch-restart" style="padding:5px 12px;font-size:12px;">↻ 换一轮</button>
@@ -1396,6 +1524,7 @@ function renderVocabChallenge() {
             ${entry.level ? `<span class="pill ${entry.level.toLowerCase()}">${escapeHtml(entry.level)}</span>` : ""}
             <span class="pill ${q.dir === "jp2cn" ? "freq" : "featured"}">${q.dir === "jp2cn" ? "日 → 中" : "中 → 日"}</span>
             ${entry.pos ? `<span class="pill neutral">${escapeHtml(entry.pos)}</span>` : ""}
+            ${isRemembered ? `<span class="pill remembered">已记住</span>` : ""}
           </div>
           <span class="muted challenge-tip">选出正确的${q.dir === "jp2cn" ? "中文释义" : "日语原文"}</span>
         </div>
@@ -1430,12 +1559,45 @@ function renderVocabChallenge() {
           answered
             ? `
           <div class="explain-box challenge-feedback ${isCorrect ? "is-correct" : "is-wrong"}">
-            <div class="challenge-feedback-title">${isCorrect ? "✓ 回答正确！" : "✕ 答错了，已按「生疏」更新 SRS"}</div>
+            <div class="challenge-feedback-title">${
+              isCorrect
+                ? isRemembered
+                  ? "✓ 回答正确！（已记住词条）"
+                  : "✓ 回答正确！"
+                : isRemembered
+                  ? "✕ 答错了（当前仍保留在「已记住」中）"
+                  : "✕ 答错了，已按「生疏」更新 SRS"
+            }</div>
             <div class="challenge-answer-detail">
               <strong>${escapeHtml(entry.word)}</strong>
               <span class="muted">${escapeHtml(entry.reading || "")}${entry.accent ? ` ${escapeHtml(entry.accent)}` : ""}</span>
               <span class="challenge-answer-mean">${escapeHtml(entry.meaning)}</span>
             </div>
+            ${
+              isCorrect && !isRemembered && threeStreak
+                ? `<div class="challenge-streak-prompt">
+                     <span>✦ 最近连续 3 次均答对！可纳入「已记住」，以后不再进入 SRS 刷卡。</span>
+                     <button class="btn primary" id="btn-ch-mark-remembered" data-id="${entry.id}" type="button">✓ 纳入「已记住」</button>
+                   </div>`
+                : isCorrect && isRemembered && actionDone === "remembered"
+                  ? `<div class="challenge-streak-prompt is-done">
+                       <span>✓ 已纳入「已记住」（后续不再进入 SRS 刷卡）</span>
+                       <button class="btn soft" id="btn-ch-undo-remembered" data-id="${entry.id}" type="button">撤销</button>
+                     </div>`
+                  : ""
+            }
+            ${
+              !isCorrect && isRemembered
+                ? `<div class="challenge-wrong-remembered-box">
+                     <span>目前仍保留在「已记住」中，是否需要按「生疏」移出并排回 SRS 复习？</span>
+                     <button class="btn soft" id="btn-ch-unremember-srs" data-id="${entry.id}" type="button">↩ 移出已记住并按「生疏」排回 SRS</button>
+                   </div>`
+                : !isCorrect && actionDone === "demoted"
+                  ? `<div class="challenge-streak-prompt is-done">
+                       <span>✓ 已移出「已记住」并按「生疏」排回 SRS 复习队列</span>
+                     </div>`
+                  : ""
+            }
             <div class="row-gap mt-12">
               <button class="btn primary" id="btn-ch-next">${isLast ? "查看本轮成绩 →" : `下一题<span class="kb-hint"> (${escapeHtml(kLabel("flip"))} / Enter)</span> →`}</button>
               <button class="btn-tts-sm" id="btn-ch-speak" type="button">🔊 朗读</button>
@@ -1463,15 +1625,16 @@ function renderVocabChallengeSummary(studied) {
     pct >= 80
       ? "太强了，回答得很稳！"
       : pct >= 60
-        ? "不错，错词已经排进复习队列。"
-        : "错词已按「生疏」重新排队，多刷两轮就熟了。";
+        ? "不错，答错的普通词已经排进复习队列。"
+        : "普通错词已按「生疏」重新排队，多刷两轮就熟了。";
 
   return `
     <div class="quiz-card challenge-card">
       <div class="stage-toolbar challenge-bar">
         <div class="row-gap challenge-dir-group">${challengeDirButtonsHtml()}</div>
+        ${challengeFilterBarHtml()}
         <div class="row-gap challenge-meta-row">
-          <span class="muted tabular challenge-progress">本轮共 ${total} 题 · 切换方向会开始新一轮</span>
+          <span class="muted tabular challenge-progress">本轮共 ${total} 题</span>
         </div>
       </div>
       <div class="card challenge-summary">
@@ -1486,15 +1649,22 @@ function renderVocabChallengeSummary(studied) {
         ${
           wrong.length
             ? `<div class="challenge-wrong-list">
-                 <div class="mini-label">本轮错词（已按「生疏」更新 SRS，约 10 分钟后再次到期）</div>
+                 <div class="mini-label">本轮错词清单</div>
                  ${wrong
-                   .map(
-                     (w) => `<div class="challenge-wrong-row">
-                       <strong>${escapeHtml(w.word)}</strong>
-                       <span class="muted">${escapeHtml(w.reading || "")}</span>
+                   .map((w) => {
+                     const stillRemembered = isRememberedVocab(w.id);
+                     return `<div class="challenge-wrong-row">
+                       <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;">
+                         <span><strong>${escapeHtml(w.word)}</strong> <span class="muted">${escapeHtml(w.reading || "")}</span></span>
+                         ${
+                           stillRemembered
+                             ? `<button class="btn-ghost-sm" data-ch-sum-demote="${w.id}" type="button">↩ 移出已记住并排回 SRS</button>`
+                             : `<span class="muted" style="font-size:11.5px;">已按「生疏」更新 SRS</span>`
+                         }
+                       </div>
                        <span class="challenge-wrong-mean">${escapeHtml(w.meaning)}</span>
-                     </div>`
-                   )
+                     </div>`;
+                   })
                    .join("")}
                </div>`
             : `<div class="challenge-perfect">全部答对，没有新增错词 🎉</div>`
@@ -1503,7 +1673,7 @@ function renderVocabChallengeSummary(studied) {
           <button class="btn primary" id="btn-ch-again">再来一轮</button>
           <button class="btn" id="btn-ch-to-srs">回到 SRS 刷卡</button>
         </div>
-        <div class="muted challenge-summary-foot">当前可考词库：${studied.length} 个已刷过的词</div>
+        <div class="muted challenge-summary-foot">当前筛选可用词库：${studied.length} 词</div>
       </div>
     </div>
   `;
@@ -1514,7 +1684,11 @@ function answerVocabChallenge(optIdx) {
   if (!q || ui.challengeSelected !== null) return;
   ui.challengeSelected = optIdx;
   const correct = optIdx === q.answerIdx;
+  const wasRemembered = isRememberedVocab(q.entry.id);
   sfx(correct ? "success" : "wrong");
+
+  state.challengeHistory = recordChallengeResult(state.challengeHistory, q.entry.id, correct);
+
   if (correct) {
     ui.challengeCorrectCount += 1;
   } else {
@@ -1522,13 +1696,16 @@ function answerVocabChallenge(optIdx) {
       id: q.entry.id,
       word: q.entry.word,
       reading: q.entry.reading || "",
-      meaning: q.entry.meaning
+      meaning: q.entry.meaning,
+      wasRemembered
     });
-    // 答错按「生疏」更新 SRS（与背词卡评 1 一致）
-    state.srsVocab[q.entry.id] = computeNextSrs(state.srsVocab[q.entry.id], 1);
-    persistState(state);
-    updateBadges();
+    // 「已记住」词答错时默认保留在已记住，由用户反馈区自主选择是否按生疏排回 SRS；普通词答错按「生疏」更新 SRS
+    if (!wasRemembered) {
+      state.srsVocab[q.entry.id] = computeNextSrs(state.srsVocab[q.entry.id], 1);
+      updateBadges();
+    }
   }
+  persistState(state);
   render();
 }
 
@@ -2505,7 +2682,7 @@ function render() {
   }
 
   const titleEl = document.getElementById("page-title");
-  if (titleEl) titleEl.textContent = VIEW_TITLES[currentView] || "烧饼日语";
+  if (titleEl) titleEl.textContent = VIEW_TITLES[currentView] || "新宁日语";
 
   document.querySelectorAll(".dock-item").forEach((n) => {
     n.classList.toggle("active", n.dataset.view === currentView);
@@ -2712,6 +2889,13 @@ function bindViewEvents(root) {
   root.querySelectorAll("[data-bstar]").forEach((b) => {
     b.addEventListener("click", () => { toggleStarVocab(b.dataset.bstar); render(); });
   });
+  root.querySelectorAll("[data-bremember]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const id = b.dataset.bremember;
+      setVocabRemembered(id, !isRememberedVocab(id));
+      render();
+    });
+  });
   root.querySelectorAll("[data-study-card]").forEach((b) => {
     b.addEventListener("click", () => {
       sfx("open");
@@ -2797,6 +2981,48 @@ function bindViewEvents(root) {
       sfx("tap");
       ui.challengeDirection = b.dataset.cdir;
       rebuildVocabChallenge();
+      render();
+    });
+  });
+  document.getElementById("challenge-status-select")?.addEventListener("change", (e) => {
+    sfx("tap");
+    ui.challengeStatusFilter = e.target.value;
+    rebuildVocabChallenge();
+    render();
+  });
+  document.getElementById("challenge-freq-select")?.addEventListener("change", (e) => {
+    sfx("tap");
+    ui.challengeFreqFilter = e.target.value;
+    rebuildVocabChallenge();
+    render();
+  });
+  document.getElementById("btn-ch-try-new")?.addEventListener("click", () => {
+    sfx("tap");
+    ui.challengeStatusFilter = "new";
+    rebuildVocabChallenge();
+    render();
+  });
+  document.getElementById("btn-ch-mark-remembered")?.addEventListener("click", (e) => {
+    const id = e.currentTarget.dataset.id;
+    setVocabRemembered(id, true);
+    ui.challengeActionDoneIds[id] = "remembered";
+    render();
+  });
+  document.getElementById("btn-ch-undo-remembered")?.addEventListener("click", (e) => {
+    const id = e.currentTarget.dataset.id;
+    setVocabRemembered(id, false);
+    delete ui.challengeActionDoneIds[id];
+    render();
+  });
+  document.getElementById("btn-ch-unremember-srs")?.addEventListener("click", (e) => {
+    const id = e.currentTarget.dataset.id;
+    setVocabRemembered(id, false, { resetAsAgain: true });
+    ui.challengeActionDoneIds[id] = "demoted";
+    render();
+  });
+  root.querySelectorAll("[data-ch-sum-demote]").forEach((b) => {
+    b.addEventListener("click", () => {
+      setVocabRemembered(b.dataset.chSumDemote, false, { resetAsAgain: true });
       render();
     });
   });
@@ -3681,7 +3907,7 @@ async function init() {
 
   // Developer Inspector & AI Feedback Debug Mode
   debugCtrl = initDebugMode({
-    swVersion: "shaobing-jp-static-v12",
+    swVersion: "shaobing-jp-static-v13",
     toast,
     getSnapshot: () => {
       const cfg = getTtsConfig();

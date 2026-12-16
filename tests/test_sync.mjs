@@ -10,6 +10,9 @@ import {
   segmentJapaneseTokens,
   renderRuby,
   buildVocabChallengeQuestions,
+  buildDailySrsQueue,
+  recordChallengeResult,
+  isThreeConsecutiveCorrect,
   computeNextSrs,
   resolveStudyFontScale,
   defaultState
@@ -351,5 +354,32 @@ const diagMd = formatDiagnosticsReport(
 );
 assert.ok(diagMd.includes("[SWIPE]"));
 assert.ok(diagMd.includes("dx=2 dy=-88 -> up"));
+
+// 11. Remembered words exclusion from SRS & 3 consecutive correct tracking
+let chHist = {};
+chHist = recordChallengeResult(chHist, "v1", true, 100);
+chHist = recordChallengeResult(chHist, "v1", true, 200);
+assert.equal(isThreeConsecutiveCorrect(chHist, "v1"), false, "2 consecutive correct is not yet 3");
+chHist = recordChallengeResult(chHist, "v1", true, 300);
+assert.equal(isThreeConsecutiveCorrect(chHist, "v1"), true, "3 consecutive correct triggers prompt");
+chHist = recordChallengeResult(chHist, "v1", false, 400);
+assert.equal(isThreeConsecutiveCorrect(chHist, "v1"), false, "1 wrong breaks 3-streak");
+chHist = recordChallengeResult(chHist, "v1", true, 500);
+chHist = recordChallengeResult(chHist, "v1", true, 600);
+assert.equal(isThreeConsecutiveCorrect(chHist, "v1"), false, "only last 2 correct after miss");
+chHist = recordChallengeResult(chHist, "v1", true, 700);
+assert.equal(isThreeConsecutiveCorrect(chHist, "v1"), true, "3 fresh consecutive correct recovers prompt");
+
+const miniPool = [{ id: "v1" }, { id: "v2" }, { id: "v3" }];
+const qWithoutExcluded = buildDailySrsQueue(miniPool, { v1: { dueAt: 100 } }, [], 20, 5000, ["v1", "v2"]);
+assert.deepEqual(qWithoutExcluded.queue.map((x) => x.id), ["v3"], "remembered words excluded from SRS due and new queues");
+assert.equal(qWithoutExcluded.totalPool, 1);
+
+const mergedRem = mergeLearningStates(
+  { _updatedAt: 1000, rememberedVocab: ["v1"], challengeHistory: { v1: { hist: [true, true], at: 100 } } },
+  { _updatedAt: 2000, rememberedVocab: ["v2"], challengeHistory: { v1: { hist: [true, true, true], at: 200 } } }
+);
+assert.deepEqual(mergedRem.rememberedVocab.sort(), ["v1", "v2"], "rememberedVocab unions across devices");
+assert.equal(isThreeConsecutiveCorrect(mergedRem.challengeHistory, "v1"), true, "newer challengeHistory wins");
 
 console.log("CLOUD_SYNC_TESTS_OK");

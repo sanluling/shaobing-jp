@@ -546,6 +546,8 @@ rt {
 .pill.n1 { background: var(--n1-soft); color: var(--n1); }
 .pill.n2 { background: var(--n2-soft); color: var(--n2); }
 .pill.good { background: var(--good-soft); color: var(--good); }
+.pill.remembered { background: rgba(79, 70, 229, 0.13); color: #4338ca; border: 1px solid rgba(79, 70, 229, 0.28); }
+[data-theme="dark"] .pill.remembered { background: rgba(129, 140, 248, 0.18); color: #a5b4fc; border-color: rgba(129, 140, 248, 0.35); }
 .pill.warn { background: var(--warn-soft); color: var(--warn); }
 .pill.neutral { background: var(--bg-soft); color: var(--text-2); }
 .pill.featured { background: var(--warn-soft); color: var(--warn); }
@@ -1324,10 +1326,12 @@ rt {
 
 /* ===== Vocab Multiple-Choice Challenge ===== */
 .challenge-card { max-width: 780px; margin: 0 auto; }
-.challenge-bar { margin-bottom: 12px; }
+.challenge-bar { margin-bottom: 12px; gap: 10px; flex-wrap: wrap; }
 .challenge-dir-group { flex-wrap: wrap; }
 .challenge-dir-group .btn { padding: 5px 12px; font-size: 12.5px; }
-.challenge-meta-row { align-items: center; }
+.challenge-filter-row { flex-wrap: wrap; gap: 8px; }
+.challenge-filter-row .select-sm { width: auto; max-width: 100%; }
+.challenge-meta-row { align-items: center; margin-left: auto; }
 .challenge-progress { font-size: 12.5px; }
 .challenge-qhead { justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
 .challenge-tip { font-size: 12px; }
@@ -1345,6 +1349,28 @@ rt {
 .challenge-feedback.is-wrong .challenge-feedback-title { color: var(--n1); }
 .challenge-answer-detail { line-height: 1.8; word-break: break-word; }
 .challenge-answer-detail .challenge-answer-mean { display: block; margin-top: 2px; }
+.challenge-streak-prompt,
+.challenge-wrong-remembered-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--card-bg);
+  border: 1px solid rgba(79, 70, 229, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.challenge-wrong-remembered-box {
+  border-color: rgba(225, 29, 72, 0.28);
+}
+.challenge-streak-prompt.is-done {
+  border-color: var(--good);
+  color: var(--good);
+}
 .challenge-key-hint { font-size: 12px; }
 .challenge-empty { text-align: center; padding: 44px 22px; }
 .challenge-empty-mark,
@@ -2425,7 +2451,11 @@ button, a, .rate-btn, .dock-item, .seg-btn, .subtab, .list-row {
   .challenge-bar { flex-direction: column; align-items: stretch; gap: 8px; }
   .challenge-dir-group { width: 100%; flex-wrap: nowrap; }
   .challenge-dir-group .btn { flex: 1 1 0; min-width: 0; min-height: 36px; padding: 5px 6px; justify-content: center; white-space: nowrap; font-size: 12.5px; }
-  .challenge-meta-row { width: 100%; justify-content: space-between; }
+  .challenge-filter-row { width: 100%; display: grid; grid-template-columns: 1.35fr 1fr; gap: 6px; }
+  .challenge-filter-row .select-sm { width: 100%; min-width: 0; }
+  .challenge-meta-row { width: 100%; justify-content: space-between; margin-left: 0; }
+  .challenge-streak-prompt .btn,
+  .challenge-wrong-remembered-box .btn { width: 100%; justify-content: center; }
   .challenge-restart { min-height: 34px; }
   .challenge-question { padding: 14px 12px; }
   .challenge-tip { display: none; }

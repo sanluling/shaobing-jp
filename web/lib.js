@@ -573,6 +573,8 @@ export function defaultState() {
     srsVocab: {},
     srsGrammar: {},
     starredVocab: [],
+    rememberedVocab: [],
+    challengeHistory: {},
     wrongQuizIds: [],
     quizHistory: {},
     notes: {},
@@ -641,6 +643,22 @@ function mergeCustomVocab(localList = [], remoteList = []) {
   return Array.from(map.values());
 }
 
+function mergeChallengeHistory(localMap = {}, remoteMap = {}) {
+  const out = {};
+  const ids = new Set([...Object.keys(localMap || {}), ...Object.keys(remoteMap || {})]);
+  const norm = (val) =>
+    Array.isArray(val)
+      ? { hist: val.slice(-10).map(Boolean), at: 0 }
+      : { hist: Array.isArray(val?.hist) ? val.hist.slice(-10).map(Boolean) : [], at: Number(val?.at || 0) };
+  for (const id of ids) {
+    const l = norm(localMap?.[id]);
+    const r = norm(remoteMap?.[id]);
+    if (!l.hist.length && !r.hist.length) continue;
+    out[id] = r.at > l.at || (r.at === l.at && r.hist.length > l.hist.length) ? r : l;
+  }
+  return out;
+}
+
 export function mergeLearningStates(localRaw, remoteRaw) {
   const base = defaultState();
   const local = { ...base, ...(localRaw || {}) };
@@ -664,6 +682,8 @@ export function mergeLearningStates(localRaw, remoteRaw) {
     dailyLog: mergeDailyLog(local.dailyLog, remote.dailyLog),
     dailyNewSeen: mergeDailyNewSeen(local.dailyNewSeen, remote.dailyNewSeen),
     starredVocab: Array.from(new Set([...(local.starredVocab || []), ...(remote.starredVocab || [])])),
+    rememberedVocab: Array.from(new Set([...(local.rememberedVocab || []), ...(remote.rememberedVocab || [])])),
+    challengeHistory: mergeChallengeHistory(local.challengeHistory, remote.challengeHistory),
     wrongQuizIds: Array.from(new Set([...(local.wrongQuizIds || []), ...(remote.wrongQuizIds || [])])),
     customVocab: mergeCustomVocab(local.customVocab, remote.customVocab),
     notes: { ...(older.notes || {}), ...(newer.notes || {}) },
@@ -789,11 +809,17 @@ export async function syncWithCloud(localState, cfgInput = null, mode = "merge")
   }
 }
 
-// Compute today's SRS study queue respecting daily new-card quota
-export function buildDailySrsQueue(pool, srsMap, seenTodayIds, dailyNewLimit, now = Date.now()) {
+// Compute today's SRS study queue respecting daily new-card quota (excluding remembered words when supplied)
+export function buildDailySrsQueue(pool, srsMap, seenTodayIds, dailyNewLimit, now = Date.now(), excludeIds = null) {
+  const excluded = excludeIds
+    ? excludeIds instanceof Set
+      ? excludeIds
+      : new Set(excludeIds)
+    : null;
+  const activePool = excluded && excluded.size ? pool.filter((item) => !excluded.has(item.id)) : pool;
   const reviewDue = [];
   const unseen = [];
-  for (const item of pool) {
+  for (const item of activePool) {
     const entry = srsMap[item.id];
     if (entry) {
       if ((entry.dueAt || 0) <= now) reviewDue.push(item);
@@ -808,7 +834,7 @@ export function buildDailySrsQueue(pool, srsMap, seenTodayIds, dailyNewLimit, no
     reviewDue,
     newQueue,
     queue: [...reviewDue, ...newQueue],
-    totalPool: pool.length,
+    totalPool: activePool.length,
     unseenTotal: unseen.length,
     remainingNew
   };
@@ -817,6 +843,30 @@ export function buildDailySrsQueue(pool, srsMap, seenTodayIds, dailyNewLimit, no
 // ===== Vocab Multiple-Choice Challenge (already-studied words) =====
 export const VOCAB_CHALLENGE_ROUND_SIZE = 10;
 export const VOCAB_CHALLENGE_DIRECTIONS = ["mix", "jp2cn", "cn2jp"];
+
+export function recordChallengeResult(historyMap = {}, wordId, isCorrect, now = Date.now()) {
+  if (!wordId) return historyMap || {};
+  const prevRaw = historyMap?.[wordId];
+  const prevHist = Array.isArray(prevRaw)
+    ? prevRaw
+    : Array.isArray(prevRaw?.hist)
+      ? prevRaw.hist
+      : [];
+  return {
+    ...(historyMap || {}),
+    [wordId]: {
+      hist: [...prevHist, Boolean(isCorrect)].slice(-10),
+      at: now
+    }
+  };
+}
+
+export function isThreeConsecutiveCorrect(historyMap = {}, wordId) {
+  if (!wordId) return false;
+  const raw = historyMap?.[wordId];
+  const hist = Array.isArray(raw) ? raw : Array.isArray(raw?.hist) ? raw.hist : [];
+  return hist.length >= 3 && hist.slice(-3).every(Boolean);
+}
 
 function shuffleCopy(list, rng = Math.random) {
   const arr = Array.isArray(list) ? [...list] : [];
