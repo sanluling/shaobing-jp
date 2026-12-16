@@ -137,6 +137,92 @@ async function handleCloudTts(request) {
   }
 }
 
+const CHUNKED_ASSETS = {
+  "/easter/xinning-song.mp3": {
+    prefix: "song",
+    size: 2117787,
+    chunkSize: 768000,
+    contentType: "audio/mpeg"
+  },
+  "/easter/xinning-treasure.mp4": {
+    prefix: "video",
+    size: 6062550,
+    chunkSize: 768000,
+    contentType: "video/mp4"
+  }
+};
+
+async function serveChunkedAsset(request, env, url, meta) {
+  if (!env.ASSETS) return new Response("Assets binding missing", { status: 500 });
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405 });
+  }
+
+  const total = meta.size;
+  const rangeHdr = request.headers.get("Range");
+  let start = 0;
+  let end = total - 1;
+  let status = 200;
+
+  if (rangeHdr) {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHdr.trim());
+    if (!m) return new Response("Invalid Range", { status: 416, headers: { "Content-Range": `bytes */${total}` } });
+    if (m[1] === "" && m[2] !== "") {
+      const suffix = Number(m[2]);
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else {
+      start = Number(m[1] || 0);
+      end = m[2] !== "" ? Math.min(total - 1, Number(m[2])) : total - 1;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+      return new Response("Range Not Satisfiable", { status: 416, headers: { "Content-Range": `bytes */${total}` } });
+    }
+    status = 206;
+  }
+
+  const length = end - start + 1;
+  const headers = {
+    "Content-Type": meta.contentType,
+    "Content-Length": String(length),
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "public, max-age=86400"
+  };
+  if (status === 206) {
+    headers["Content-Range"] = `bytes ${start}-${end}/${total}`;
+  }
+
+  if (request.method === "HEAD") {
+    return new Response(null, { status, headers });
+  }
+
+  const firstIdx = Math.floor(start / meta.chunkSize);
+  const lastIdx = Math.floor(end / meta.chunkSize);
+  const stream = new ReadableStream({
+    async start(controller) {
+      try {
+        for (let idx = firstIdx; idx <= lastIdx; idx++) {
+          const partUrl = new URL(`/easter/parts/${meta.prefix}.${idx}.bin`, url.origin);
+          const partRes = await env.ASSETS.fetch(new Request(partUrl));
+          if (!partRes.ok) throw new Error(`Missing chunk ${idx}`);
+          const buf = new Uint8Array(await partRes.arrayBuffer());
+          const chunkGlobalStart = idx * meta.chunkSize;
+          const sliceStart = Math.max(0, start - chunkGlobalStart);
+          const sliceEnd = Math.min(buf.length, end - chunkGlobalStart + 1);
+          if (sliceEnd > sliceStart) {
+            controller.enqueue(buf.subarray(sliceStart, sliceEnd));
+          }
+        }
+        controller.close();
+      } catch (err) {
+        controller.error(err);
+      }
+    }
+  });
+
+  return new Response(stream, { status, headers });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -221,6 +307,11 @@ export default {
     // Cloud mode does not host local Python furigana endpoint; return clean JSON 501
     if (url.pathname === "/api/furigana") {
       return jsonResponse({ error: "Not available in cloud mode" }, 501);
+    }
+
+    const chunkedMeta = CHUNKED_ASSETS[url.pathname];
+    if (chunkedMeta) {
+      return serveChunkedAsset(request, env, url, chunkedMeta);
     }
 
     if (env.ASSETS) {

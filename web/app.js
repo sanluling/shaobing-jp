@@ -3599,8 +3599,63 @@ async function init() {
     }
   });
 
-  // Brand home & Floating Bottom Magnification Dock
-  document.getElementById("btn-brand-home")?.addEventListener("click", () => switchView("dashboard"));
+  // Brand home & 10-tap easter egg on左上角「宁」(.brand-mark)
+  const easterModal = document.getElementById("easter-modal");
+  const easterAudio = document.getElementById("easter-audio");
+  const easterVideo = document.getElementById("easter-video");
+  const switchEasterTab = (tab, { autoplay = false } = {}) => {
+    document.querySelectorAll("[data-easter-tab]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.easterTab === tab);
+    });
+    document.getElementById("easter-panel-song")?.classList.toggle("hidden", tab !== "song");
+    document.getElementById("easter-panel-video")?.classList.toggle("hidden", tab !== "video");
+    if (tab === "song") {
+      easterVideo?.pause?.();
+      if (autoplay) easterAudio?.play?.().catch(() => {});
+    } else {
+      easterAudio?.pause?.();
+      if (autoplay) easterVideo?.play?.().catch(() => {});
+    }
+  };
+  const openEasterModal = () => {
+    sfx("success");
+    audioEngine.stop();
+    switchEasterTab("song", { autoplay: false });
+    easterModal?.classList.remove("hidden");
+  };
+  const closeEasterModal = () => {
+    easterAudio?.pause?.();
+    easterVideo?.pause?.();
+    easterModal?.classList.add("hidden");
+  };
+
+  let brandMarkTaps = 0;
+  let brandMarkLastTapAt = 0;
+  document.getElementById("btn-brand-home")?.addEventListener("click", (e) => {
+    if (e.target.closest(".brand-mark")) {
+      const now = Date.now();
+      brandMarkTaps = now - brandMarkLastTapAt <= 1500 ? brandMarkTaps + 1 : 1;
+      brandMarkLastTapAt = now;
+      if (brandMarkTaps >= 10) {
+        brandMarkTaps = 0;
+        openEasterModal();
+        return;
+      }
+    } else {
+      brandMarkTaps = 0;
+    }
+    switchView("dashboard");
+  });
+
+  document.getElementById("btn-close-easter")?.addEventListener("click", () => { sfx("tap"); closeEasterModal(); });
+  easterModal?.addEventListener("click", (e) => { if (e.target === easterModal) closeEasterModal(); });
+  document.querySelectorAll("[data-easter-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      sfx("tap");
+      switchEasterTab(btn.dataset.easterTab, { autoplay: true });
+    });
+  });
+  // Floating Bottom Magnification Dock
   const dockEl = document.getElementById("main-dock");
   if (dockEl) {
     initMagnificationDock(dockEl);
@@ -3907,7 +3962,7 @@ async function init() {
 
   // Developer Inspector & AI Feedback Debug Mode
   debugCtrl = initDebugMode({
-    swVersion: "shaobing-jp-static-v13",
+    swVersion: "shaobing-jp-static-v14",
     toast,
     getSnapshot: () => {
       const cfg = getTtsConfig();
@@ -4003,13 +4058,15 @@ async function init() {
       closeSyncModal();
       closeVoiceModal();
       closeMobileSettingsModal();
+      closeEasterModal();
       if (typing) document.activeElement.blur();
       return;
     }
     const syncModalOpen = syncModal && !syncModal.classList.contains("hidden");
     const voiceModalOpen = voiceModal && !voiceModal.classList.contains("hidden");
     const msModalOpen = mobileSettingsModal && !mobileSettingsModal.classList.contains("hidden");
-    if (typing || modalOpen || syncModalOpen || voiceModalOpen || msModalOpen) return;
+    const easterModalOpen = easterModal && !easterModal.classList.contains("hidden");
+    if (typing || modalOpen || syncModalOpen || voiceModalOpen || msModalOpen || easterModalOpen) return;
 
     if (e.key === "/") {
       e.preventDefault();

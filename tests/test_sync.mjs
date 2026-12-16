@@ -382,4 +382,33 @@ const mergedRem = mergeLearningStates(
 assert.deepEqual(mergedRem.rememberedVocab.sort(), ["v1", "v2"], "rememberedVocab unions across devices");
 assert.equal(isThreeConsecutiveCorrect(mergedRem.challengeHistory, "v1"), true, "newer challengeHistory wins");
 
+// 12. Chunked media Range streaming across chunk boundary
+const chunkEnv = {
+  ...env,
+  ASSETS: {
+    async fetch(req) {
+      const p = new URL(req.url).pathname;
+      const m = /\/easter\/parts\/video\.(\d+)\.bin$/.exec(p);
+      if (!m) return new Response("Not found", { status: 404 });
+      const idx = Number(m[1]);
+      const buf = new Uint8Array(768000);
+      buf.fill(idx + 1);
+      buf[buf.length - 1] = 0xaa;
+      buf[0] = 0xbb;
+      return new Response(buf, { status: 200 });
+    }
+  }
+};
+const rangeRes = await worker.fetch(
+  new Request("https://app.test/easter/xinning-treasure.mp4", {
+    headers: { Range: "bytes=767998-768001" }
+  }),
+  chunkEnv
+);
+assert.equal(rangeRes.status, 206);
+assert.equal(rangeRes.headers.get("Content-Range"), "bytes 767998-768001/6062550");
+assert.equal(rangeRes.headers.get("Content-Type"), "video/mp4");
+const bytes = new Uint8Array(await rangeRes.arrayBuffer());
+assert.deepEqual(Array.from(bytes), [1, 0xaa, 0xbb, 2], "cross-chunk byte splice is exact");
+
 console.log("CLOUD_SYNC_TESTS_OK");
