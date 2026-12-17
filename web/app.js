@@ -812,7 +812,7 @@ function addCustomWord(word, reading, meaning) {
   if (!cleanWord) return null;
   const newWord = {
     id: `v-custom-${Date.now()}`,
-    level: state.levelFilter === "N2" ? "N2" : "N1",
+    level: ["N3", "N2", "N1"].includes(state.levelFilter) ? state.levelFilter : "N1",
     word: cleanWord,
     reading: (reading || "").trim() || cleanWord,
     accent: "",
@@ -897,12 +897,13 @@ function renderDashboard() {
   const readDone = Object.keys(state.readingCompleted || {}).length;
   const readScore = Math.min(100, Math.round((readDone / Math.max(1, READING_DATA.length)) * 100));
 
+  const n3Count = allVocab().filter((v) => v.level === "N3").length;
   const n2Count = allVocab().filter((v) => v.level === "N2").length;
   const n1Count = allVocab().filter((v) => v.level === "N1").length;
   const { cols, total84, activeDays } = buildHeatmapCols();
   const hmTheme = state.heatmapTheme || "indigo";
   const quotaVal = (state.dailyNewVocabLimit ?? 20) >= 9999 ? 60 : Math.min(60, Math.max(10, state.dailyNewVocabLimit ?? 20));
-  const levelLabel = state.levelFilter === "ALL" ? "JLPT N2 / N1 全域备考舱" : `JLPT ${state.levelFilter} 专项冲刺舱`;
+  const levelLabel = state.levelFilter === "ALL" ? "JLPT N3 / N2 / N1 全域备考舱" : `JLPT ${state.levelFilter} 专项冲刺舱`;
 
   return `
     <section class="hero-bento">
@@ -914,7 +915,7 @@ function renderDashboard() {
           </div>
           <h1 class="hero-heading shiny-text">今日冲刺 · ${dueVocab + dueGrammar} 项待学</h1>
           <p class="hero-sub">
-            内置 N2 ${n2Count.toLocaleString()} 词、N1 ${n1Count.toLocaleString()} 词与 ${GRAMMAR_DATA.length} 条高频语法。按艾宾浩斯遗忘曲线调度，拖动右侧知识球探索掌握分布。
+            内置 N3 ${n3Count.toLocaleString()} 词、N2 ${n2Count.toLocaleString()} 词、N1 ${n1Count.toLocaleString()} 词与 ${GRAMMAR_DATA.length} 条高频语法。按艾宾浩斯遗忘曲线调度，拖动右侧知识球探索掌握分布。
           </p>
           <div class="row-gap">
             <button class="btn-dune" data-jump="${dueVocab > 0 ? "vocab" : "grammar"}">
@@ -929,6 +930,7 @@ function renderDashboard() {
           <canvas id="knowledge-sphere" class="sphere-canvas" width="220" height="220"></canvas>
           <div class="sphere-legend">
             <span><i class="sphere-dot" style="background:var(--good)"></i>已掌握</span>
+            <span><i class="sphere-dot" style="background:var(--n3)"></i>N3</span>
             <span><i class="sphere-dot" style="background:var(--n2)"></i>N2</span>
             <span><i class="sphere-dot" style="background:var(--n1)"></i>N1</span>
           </div>
@@ -1458,7 +1460,7 @@ function renderVocabChallenge() {
   const filterBar = challengeFilterBarHtml();
 
   if (!studied.length) {
-    const scope = state.levelFilter === "ALL" ? "N2 / N1" : state.levelFilter;
+    const scope = state.levelFilter === "ALL" ? "N3 / N2 / N1" : state.levelFilter;
     const statusLabelMap = {
       studied: "已学词（不含已记住）",
       learning: "学习中词条",
@@ -3427,7 +3429,7 @@ function bindViewEvents(root) {
   if (doCsv) {
     doCsv.addEventListener("click", () => {
       const txt = document.getElementById("csv-import-text").value;
-      const items = parseVocabCsv(txt, state.levelFilter === "N2" ? "N2" : "N1");
+      const items = parseVocabCsv(txt, ["N3", "N2", "N1"].includes(state.levelFilter) ? state.levelFilter : "N1");
       if (!items.length) { toast("未识别到有效词条，请检查逗号或 Tab 分隔格式"); return; }
       state.customVocab.unshift(...items);
       items.forEach((it) => { if (!state.starredVocab.includes(it.id)) state.starredVocab.unshift(it.id); });
@@ -3463,16 +3465,18 @@ function switchView(view) {
 async function loadExtendedVocabCatalog() {
   if (vocabCatalogLoaded) return;
   try {
-    const [n2Res, n1Res] = await Promise.all([
+    const [n3Res, n2Res, n1Res] = await Promise.all([
+      fetch("/data/vocab_n3.json"),
       fetch("/data/vocab_n2.json"),
       fetch("/data/vocab_n1.json")
     ]);
-    const [n2, n1] = await Promise.all([
+    const [n3, n2, n1] = await Promise.all([
+      n3Res.ok ? n3Res.json() : [],
       n2Res.ok ? n2Res.json() : [],
       n1Res.ok ? n1Res.json() : []
     ]);
     const featuredKeys = new Set(FEATURED_VOCAB.map((v) => `${v.level}|${v.word}|${v.reading}`));
-    extendedVocab = [...n2, ...n1].filter(
+    extendedVocab = [...n3, ...n2, ...n1].filter(
       (v) => !featuredKeys.has(`${v.level}|${v.word}|${v.reading}`)
     );
     vocabCatalogLoaded = true;
@@ -3962,7 +3966,7 @@ async function init() {
 
   // Developer Inspector & AI Feedback Debug Mode
   debugCtrl = initDebugMode({
-    swVersion: "shaobing-jp-static-v14",
+    swVersion: "shaobing-jp-static-v15",
     toast,
     getSnapshot: () => {
       const cfg = getTtsConfig();

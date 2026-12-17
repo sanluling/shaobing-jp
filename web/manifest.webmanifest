@@ -1,5 +1,5 @@
 {
-  "name": "新宁日语・多端冲刺版 (N2/N1)",
+  "name": "新宁日语・多端冲刺版 (N3/N2/N1)",
   "short_name": "新宁日语",
   "start_url": "/",
   "scope": "/",
@@ -7,7 +7,7 @@
   "orientation": "any",
   "background_color": "#f4f4f5",
   "theme_color": "#f4f4f5",
-  "description": "面向 JLPT N2/N1 的多端日语学习 PWA：艾宾浩斯背词、易混语法、精听听抄与手机电脑云同步。",
+  "description": "面向 JLPT N3/N2/N1 的多端日语学习 PWA：艾宾浩斯背词、易混语法、精听听抄与手机电脑云同步。",
   "icons": [
     {
       "src": "/icon.svg",

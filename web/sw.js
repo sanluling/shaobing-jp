@@ -1,5 +1,5 @@
 // Network-first PWA service worker: live updates online, full vocab/grammar offline fallback, bypasses /api/*
-const CACHE_NAME = "shaobing-jp-static-v14";
+const CACHE_NAME = "shaobing-jp-static-v15";
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => {

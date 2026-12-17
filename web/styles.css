@@ -21,6 +21,8 @@
   --ink-inv: #ffffff;
   --accent: #2f4fd0;
   --accent-soft: rgba(47, 79, 208, 0.10);
+  --n3: #0f766e;
+  --n3-soft: rgba(15, 118, 110, 0.12);
   --n2: #2f4fd0;
   --n2-soft: rgba(47, 79, 208, 0.11);
   --n1: #c43030;
@@ -61,6 +63,8 @@
   --ink-inv: #111111;
   --accent: #7aa2ff;
   --accent-soft: rgba(122, 162, 255, 0.16);
+  --n3: #2dd4bf;
+  --n3-soft: rgba(45, 212, 191, 0.16);
   --n2: #7aa2ff;
   --n2-soft: rgba(122, 162, 255, 0.16);
   --n1: #f07b6e;
@@ -545,6 +549,7 @@ rt {
 }
 .pill.n1 { background: var(--n1-soft); color: var(--n1); }
 .pill.n2 { background: var(--n2-soft); color: var(--n2); }
+.pill.n3 { background: var(--n3-soft); color: var(--n3); }
 .pill.good { background: var(--good-soft); color: var(--good); }
 .pill.remembered { background: rgba(79, 70, 229, 0.13); color: #4338ca; border: 1px solid rgba(79, 70, 229, 0.28); }
 [data-theme="dark"] .pill.remembered { background: rgba(129, 140, 248, 0.18); color: #a5b4fc; border-color: rgba(129, 140, 248, 0.35); }

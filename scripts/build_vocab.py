@@ -1,4 +1,4 @@
-"""Download and normalize open-source JLPT N2 & N1 Chinese vocabulary from 5mdld/anki-jlpt-decks (CC BY-NC 4.0)."""
+"""Download and normalize open-source JLPT N3, N2 & N1 Chinese vocabulary from 5mdld/anki-jlpt-decks (CC BY-NC 4.0)."""
 
 from __future__ import annotations
 
@@ -61,14 +61,16 @@ def build() -> None:
     lines = [line for line in raw_text.splitlines() if line and not line.startswith("#")]
     reader = csv.reader(lines, delimiter="\t")
 
-    buckets: dict[str, list[tuple[int, float, dict]]] = {"N2": [], "N1": []}
-    seen: dict[str, set[tuple[str, str]]] = {"N2": set(), "N1": set()}
+    buckets: dict[str, list[tuple[int, float, dict]]] = {"N3": [], "N2": [], "N1": []}
+    seen: dict[str, set[tuple[str, str]]] = {"N3": set(), "N2": set(), "N1": set()}
 
     for row in reader:
         if len(row) < 16:
             continue
         deck = row[1]
-        if "::4-N2" in deck:
+        if "::3-N3" in deck:
+            level = "N3"
+        elif "::4-N2" in deck:
             level = "N2"
         elif "::5-N1" in deck:
             level = "N1"
@@ -110,7 +112,7 @@ def build() -> None:
         buckets[level].append((FREQ_ORDER.get(freq, 1), rank, entry))
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    for level in ("N2", "N1"):
+    for level in ("N3", "N2", "N1"):
         items = buckets[level]
         items.sort(key=lambda t: (t[0], t[1]))
         payload = []
