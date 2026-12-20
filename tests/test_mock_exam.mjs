@@ -8,6 +8,8 @@ import {
   collectExamQuestions,
   gradeExamPack,
   mapListeningItemToTrack,
+  findKeySentenceIndices,
+  buildListeningStudioItems,
   matchAudioFileToItem,
   renderExamRichText,
   renderExamPassageParagraphs,
@@ -87,6 +89,37 @@ assert.equal(studioTrack.mountedAudioUrl, "blob:mock-l01");
 assert.equal(studioTrack.sentences.length, firstListenItem.sentences.length);
 assert.equal(studioTrack.sentences[0].start, 0);
 assert.ok(studioTrack.sentences[0].end > 0);
+assert.equal(studioTrack.questions.length, firstListenItem.questions.length);
+
+// 3b. Training Cabin queue filtering, wrong/done sync, and key sentence detection
+const keyIdxs = findKeySentenceIndices(firstListenItem);
+assert.ok(Array.isArray(keyIdxs) && keyIdxs.length >= 1, "should highlight key evidence sentence from explain");
+assert.ok(keyIdxs.includes(5), "m01-l01 explain quotes sentence #6 (index 5)");
+
+const mockWrongEntry = {
+  id: "n2-mock-01::m01-lq01",
+  qid: "m01-lq01",
+  packId: "n2-mock-01",
+  section: "listening",
+  itemId: "m01-l01",
+  listenDoneAt: 0
+};
+const qAll = buildListeningStudioItems([pack], [mockWrongEntry], { "mock:n2-mock-01:m01-l02": 1234 });
+assert.equal(qAll.counts.all, 30);
+assert.equal(qAll.counts.wrong, 1);
+assert.equal(qAll.counts.done, 1);
+assert.equal(qAll.counts.todo, 29);
+
+const qWrong = buildListeningStudioItems([pack], [mockWrongEntry], {}, { status: "wrong" });
+assert.equal(qWrong.items.length, 1);
+assert.equal(qWrong.items[0].item.id, "m01-l01");
+assert.equal(qWrong.items[0].isTodo, true);
+
+const qM5 = buildListeningStudioItems([pack], [], {}, { mondai: 5 });
+assert.equal(qM5.items.length, 3);
+
+const qWrongDone = buildListeningStudioItems([pack], [{ ...mockWrongEntry, listenDoneAt: 9999 }], {}, { status: "done" });
+assert.equal(qWrongDone.items.length, 1, "wrong item marked listenDoneAt should appear in done");
 
 // 4. Safe rich text & Mondai 14 Markdown table + Ruby rendering
 const stemHtml = renderExamRichText("いつも<u>{清潔|せいけつ}</u>な<script>alert(1)</script>服装", true);

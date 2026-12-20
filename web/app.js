@@ -53,6 +53,8 @@ import {
   collectExamQuestions,
   gradeExamPack,
   mapListeningItemToTrack,
+  findKeySentenceIndices,
+  buildListeningStudioItems,
   matchAudioFileToItem,
   fileBasename,
   renderExamRichText,
@@ -69,7 +71,7 @@ const VIEW_TITLES = {
   grammar: "语法与刷题",
   listening: "精听与听抄",
   reading: "阅读与划词",
-  exam: "JLPT 模拟卷",
+  exam: "模考与听力训练舱",
   notebook: "生词与错题本"
 };
 
@@ -137,6 +139,11 @@ const ui = {
   localAudioMode: "single", // single | all
   localTrack: null,
   mockTrack: null,
+  listenPackFilter: "ALL",
+  listenStatusFilter: "ALL", // ALL | todo | wrong | done
+  listenMondaiFilter: "ALL", // ALL | 1..5
+  listenQuizAnswers: {},
+  examMainTab: "papers", // papers | listening
   examReturnPackId: null,
   examPackId: null,
   examTab: "language", // language | reading | listening
@@ -1056,13 +1063,13 @@ function renderDashboard() {
         <div class="folder-back">
           <div class="folder-tab"></div>
           <div class="folder-sheet s2"></div>
-          <div class="folder-sheet s1">Nanami / Keita · OTP 听写格 · LRC 导入</div>
+          <div class="folder-sheet s1">模考盲听 · 考题直答 · 待精听错题闭环</div>
           <div class="folder-front">
             <div class="folder-top">
-              <span class="folder-title">精听与听抄</span>
-              <span class="pill warn">${LISTENING_DATA.length} 篇</span>
+              <span class="folder-title">模考听力训练舱</span>
+              <span class="pill warn">${mockPacks.reduce((s, p) => s + (p._stats?.listeningItemCount || 0), 0) || LISTENING_DATA.length} 题</span>
             </div>
-            <div class="folder-desc">单句循环、字符格听写、麦克风跟读与本地音频</div>
+            <div class="folder-desc">盲听作答、关键句高亮、逐句循环听写与 MP3 切句</div>
           </div>
         </div>
       </button>
@@ -2195,10 +2202,150 @@ function nextQuiz() {
   render();
 }
 
-// ===== View 4: Listening & Shadowing Studio (Soft Aurora + OTP Dictation Grid) =====
+// ===== View 4: Exam-Linked Listening Training Cabin (inside Exam view) =====
+function isListeningStudioActive() {
+  return currentView === "listening" || (currentView === "exam" && ui.examMainTab === "listening");
+}
+
+function getMockListeningStatus(packId, item) {
+  const trackId = `mock:${packId}:${item.id}`;
+  const qIds = new Set((item.questions || []).map((q) => q.id));
+  const wrongEntries = (state.mockWrongBank || []).filter(
+    (w) =>
+      w &&
+      w.section === "listening" &&
+      w.packId === packId &&
+      (w.itemId === item.id || qIds.has(w.qid))
+  );
+  const isWrong = wrongEntries.length > 0;
+  const isDone = isWrong
+    ? wrongEntries.every((w) => Boolean(w.listenDoneAt))
+    : Boolean(state.listenCompleted?.[trackId]);
+  return { trackId, isWrong, wrongEntries, isDone, isTodo: !isDone };
+}
+
+function setMockListeningDone(track, done) {
+  if (!track?.isMockTrack) return;
+  const packId = track.mockPackId;
+  const itemId = track.mockItemId;
+  const now = Date.now();
+  const qIds = new Set((track.questions || []).map((q) => q.id));
+
+  if (!state.listenCompleted || typeof state.listenCompleted !== "object") {
+    state.listenCompleted = {};
+  }
+  if (done) {
+    state.listenCompleted[track.id] = now;
+    logStudy("listen", 1);
+  } else {
+    delete state.listenCompleted[track.id];
+  }
+
+  if (Array.isArray(state.mockWrongBank)) {
+    for (const w of state.mockWrongBank) {
+      if (
+        w &&
+        w.section === "listening" &&
+        w.packId === packId &&
+        (w.itemId === itemId || qIds.has(w.qid))
+      ) {
+        w.listenDoneAt = done ? now : 0;
+        w.addedAt = now;
+      }
+    }
+  }
+  persistState(state);
+  updateBadges();
+}
+
+function upsertListeningQuestionToWrongBank(pack, item, question, userAnswer) {
+  if (!pack || !item || !question) return;
+  if (!Array.isArray(state.mockWrongBank)) state.mockWrongBank = [];
+  const uid = `${pack.id}::${question.id}`;
+  const now = Date.now();
+  const existing = state.mockWrongBank.find((w) => w.id === uid);
+  const snap = {
+    id: uid,
+    qid: question.id,
+    packId: pack.id,
+    packTitle: pack.title || pack.id,
+    level: pack.level || "N2",
+    tier: pack.tier || "",
+    section: "listening",
+    mondaiTitle: item.mondaiTitle || `聴解 問題 ${item.mondai || ""}`.trim(),
+    category: item.category || "聴解",
+    itemId: item.id,
+    trackTitle: item.trackTitle || "",
+    audioFile: item.audioFile || "",
+    sentences: item.sentences || [],
+    number: question.number || 0,
+    displayNo: existing?.displayNo || `L${question.number || ""}`,
+    stem: question.prompt || question.stem || "",
+    options: question.options || [],
+    answer: Number(question.answer),
+    userAnswer: Number(userAnswer),
+    explain: question.explain || "",
+    tags: [item.category || "聴解"],
+    addedAt: now,
+    listenDoneAt: 0
+  };
+  state.mockWrongBank = [snap, ...state.mockWrongBank.filter((w) => w.id !== uid)];
+  persistState(state);
+  updateBadges();
+}
+
+function selectMockTrackInCabin(pack, item, { mondai = null, mondaiTitle = "", fromExam = false } = {}) {
+  const matched = matchAudioFileToItem(item, mockAudioMap);
+  const track = mapListeningItemToTrack(pack, item, {
+    audioUrl: matched?.url || null,
+    audioFileName: matched?.name || "",
+    mondai,
+    mondaiTitle
+  });
+  ui.mockTrack = track;
+  ui.listenTrackId = track.id;
+  ui.listenSentenceIdx = 0;
+  ui.listenDictInput = "";
+  ui.listenDictResult = null;
+  if (fromExam) ui.examReturnPackId = pack?.id || null;
+
+  // True exam blind mode: hide transcript & translation until the question is answered or already mastered
+  const st = getMockListeningStatus(pack.id, item);
+  const hasAnyAns = (track.questions || []).some((q) => ui.listenQuizAnswers[q.id] !== undefined);
+  if (hasAnyAns || st.isDone) {
+    ui.listenShowText = true;
+    ui.listenShowCn = true;
+  } else {
+    ui.listenShowText = false;
+    ui.listenShowCn = false;
+  }
+
+  if (matched?.url) {
+    attachLocalAudioElement(matched.url, { revokePrev: false });
+  } else {
+    attachLocalAudioElement(null, { revokePrev: false });
+  }
+}
+
 function getActiveListeningTrack() {
   if (ui.mockTrack && ui.listenTrackId === ui.mockTrack.id) return ui.mockTrack;
   if (ui.localTrack && ui.listenTrackId === ui.localTrack.id) return ui.localTrack;
+  if (mockPacks.length) {
+    const { items } = buildListeningStudioItems(
+      mockPacks,
+      state?.mockWrongBank || [],
+      state?.listenCompleted || {},
+      { packId: ui.listenPackFilter, status: ui.listenStatusFilter, mondai: ui.listenMondaiFilter }
+    );
+    const hit = items.find((e) => e.trackId === ui.listenTrackId) || items[0];
+    if (hit) {
+      selectMockTrackInCabin(hit.pack, hit.item, {
+        mondai: hit.mondai,
+        mondaiTitle: hit.mondaiTitle
+      });
+      return ui.mockTrack;
+    }
+  }
   const list = filteredByLevel(LISTENING_DATA);
   const found = list.find((t) => t.id === ui.listenTrackId) || list[0] || LISTENING_DATA[0];
   ui.listenTrackId = found.id;
@@ -2229,13 +2376,13 @@ function attachLocalAudioElement(url, { revokePrev = false } = {}) {
 
     if (ui.localAudioMode === "single") {
       if (el.currentTime >= endTime) {
-        if (ui.listenLoop && currentView === "listening") {
+        if (ui.listenLoop && isListeningStudioActive()) {
           el.currentTime = startTime;
         } else {
           el.pause();
         }
       }
-    } else if (ui.listenLoop && currentView === "listening") {
+    } else if (ui.listenLoop && isListeningStudioActive()) {
       if (el.currentTime >= endTime) {
         el.currentTime = startTime;
       }
@@ -2245,7 +2392,7 @@ function attachLocalAudioElement(url, { revokePrev = false } = {}) {
         const ed = Number.isFinite(Number(s.end)) ? Number(s.end) : st + 5;
         return el.currentTime >= st && el.currentTime < ed;
       });
-      if (nextIdx >= 0 && nextIdx !== ui.listenSentenceIdx && currentView === "listening") {
+      if (nextIdx >= 0 && nextIdx !== ui.listenSentenceIdx && isListeningStudioActive()) {
         ui.listenSentenceIdx = nextIdx;
         document.querySelectorAll(".sentence-card").forEach((card) => {
           card.classList.toggle("active", Number(card.dataset.sidx) === nextIdx);
@@ -2264,7 +2411,7 @@ function playListeningSentence(idx) {
   ui.listenDictResult = null;
   const sent = track.sentences[idx];
 
-  if (!state.listenCompleted[track.id]) {
+  if (!track.isMockTrack && !state.listenCompleted[track.id]) {
     state.listenCompleted[track.id] = Date.now();
     logStudy("listen", 1);
     persistState(state);
@@ -2283,7 +2430,7 @@ function playListeningSentence(idx) {
       voice,
       rate: ui.listenRate,
       onEnded: () => {
-        if (ui.listenLoop && currentView === "listening") {
+        if (ui.listenLoop && isListeningStudioActive()) {
           setTimeout(() => playListeningSentence(idx), 450);
         }
       }
@@ -2306,7 +2453,7 @@ function playAllListeningFrom(startIdx = 0) {
     return;
   }
   const step = (idx) => {
-    if (currentView !== "listening" || idx >= track.sentences.length) return;
+    if (!isListeningStudioActive() || idx >= track.sentences.length) return;
     ui.listenSentenceIdx = idx;
     render();
     const sent = track.sentences[idx];
@@ -2337,52 +2484,217 @@ function renderOtpCellsHtml(targetLen, currentVal) {
   return html;
 }
 
-function renderListening() {
-  const list = [...filteredByLevel(LISTENING_DATA)];
-  if (ui.localTrack) list.unshift(ui.localTrack);
-  if (ui.mockTrack) list.unshift(ui.mockTrack);
-  const track = getActiveListeningTrack();
+function renderStudioQuestionCard(track) {
+  if (!track?.isMockTrack || !Array.isArray(track.questions) || !track.questions.length) return "";
+  const allAnswered = track.questions.every((q) => ui.listenQuizAnswers[q.id] !== undefined);
+  const wrongIds = new Set((state.mockWrongBank || []).map((w) => w.id));
 
-  const mockBannerHtml = track.isMockTrack
-    ? `
-      <div class="mock-listen-banner">
-        <div class="row-gap" style="flex-wrap:wrap;">
-          ${ui.examReturnPackId ? `<button class="btn soft" id="btn-back-to-exam">← 返回模拟卷</button>` : ""}
-          <span class="pill ${track.isLocal ? "good" : "n2"}">
-            ${track.isLocal ? `🎵 本地 MP3 精准切句：${escapeHtml(track.mountedAudioName || fileBasename(track.audioFile))}` : "🔊 Edge-TTS 逐句播音"}
-          </span>
-          ${track.audioFile && !track.isLocal ? `<span class="muted" style="font-size:12px;">建议音频：<code>${escapeHtml(fileBasename(track.audioFile))}</code></span>` : ""}
+  return `
+    <div class="studio-quiz-card">
+      <div class="studio-quiz-head">
+        <div class="row-gap" style="flex-wrap:wrap;gap:6px;">
+          <strong>🎯 本题考题（${track.questions.length > 1 ? `共 ${track.questions.length} 问` : "听完直答"}）</strong>
+          <span class="pill ${allAnswered ? "good" : "warn"}">${allAnswered ? "已核对 · 原文与关键句已展开" : "盲听模式：选答案后自动揭晓原文与解析"}</span>
         </div>
+        ${
+          !allAnswered && !ui.listenShowText
+            ? `<button class="btn soft" style="padding:4px 10px;font-size:12px;" id="btn-l-peek-script">👁 提前看原文</button>`
+            : ""
+        }
+      </div>
+      <div class="studio-quiz-list">
+        ${track.questions
+          .map((q, qi) => {
+            const picked = ui.listenQuizAnswers[q.id];
+            const hasAns = picked !== undefined;
+            const isCorrect = hasAns && Number(picked) === Number(q.answer);
+            const uid = `${track.mockPackId}::${q.id}`;
+            const inWrong = wrongIds.has(uid);
+            return `
+              <div class="studio-quiz-item ${hasAns ? (isCorrect ? "is-correct" : "is-wrong") : ""}">
+                <div class="studio-quiz-prompt">
+                  <span class="exam-q-no">${track.questions.length > 1 ? `Q${qi + 1}` : "问题"}</span>
+                  <span>${renderExamRichText(q.prompt || q.stem || "根据录音选择最佳答案", true)}</span>
+                </div>
+                <div class="quiz-options">
+                  ${(q.options || [])
+                    .map((opt, idx) => {
+                      let cls = "quiz-opt";
+                      if (hasAns) {
+                        if (idx === Number(q.answer)) cls += " correct";
+                        else if (idx === Number(picked)) cls += " wrong";
+                      }
+                      return `
+                        <button class="${cls}" data-l-quiz-opt="${escapeHtml(q.id)}" data-opt-idx="${idx}">
+                          <span class="opt-num">${idx + 1}</span>
+                          <span>${renderExamRichText(opt, true)}</span>
+                        </button>`;
+                    })
+                    .join("")}
+                </div>
+                ${
+                  hasAns
+                    ? `
+                      <div class="explain-box mt-10">
+                        <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:4px;">
+                          <strong style="color:${isCorrect ? "var(--good)" : "var(--n1)"};">
+                            ${isCorrect ? "✓ 回答正确！" : `✗ 选了 ${Number(picked) + 1}，正解为选项 ${Number(q.answer) + 1}（已标为「待精听」错题）`}
+                          </strong>
+                          ${
+                            isCorrect && inWrong
+                              ? `<button class="btn soft" style="padding:3px 10px;font-size:12px;" data-l-remove-wrong="${escapeHtml(uid)}">✓ 答对了，移出错题本</button>`
+                              : ""
+                          }
+                        </div>
+                        ${q.explain ? `<div>${escapeHtml(q.explain)}</div>` : ""}
+                      </div>`
+                    : ""
+                }
+              </div>`;
+          })
+          .join("")}
+      </div>
+    </div>
+  `;
+}
+
+function renderListening() {
+  const studio = buildListeningStudioItems(
+    mockPacks,
+    state.mockWrongBank || [],
+    state.listenCompleted || {},
+    { packId: ui.listenPackFilter, status: ui.listenStatusFilter, mondai: ui.listenMondaiFilter }
+  );
+  const track = getActiveListeningTrack();
+  const isMock = Boolean(track?.isMockTrack);
+  const studioIdx = isMock ? studio.items.findIndex((e) => e.trackId === track.id) : -1;
+  const prevEntry = studioIdx > 0 ? studio.items[studioIdx - 1] : null;
+  const nextEntry = studioIdx >= 0 && studioIdx < studio.items.length - 1 ? studio.items[studioIdx + 1] : null;
+  const trackStatus = isMock ? getMockListeningStatus(track.mockPackId, { id: track.mockItemId, questions: track.questions }) : null;
+  const anyQuizAnswered = isMock && (track.questions || []).some((q) => ui.listenQuizAnswers[q.id] !== undefined);
+  const keySentSet = new Set(anyQuizAnswered || trackStatus?.isDone ? findKeySentenceIndices(track) : []);
+  const legacyList = [...filteredByLevel(LISTENING_DATA)];
+  if (ui.localTrack) legacyList.unshift(ui.localTrack);
+  const mountedMp3Count = Object.keys(mockAudioMap).length;
+
+  const mockBannerHtml = `
+    <div class="mock-listen-banner">
+      <div class="row-gap" style="flex-wrap:wrap;gap:6px;">
+        ${ui.examReturnPackId ? `<button class="btn soft" id="btn-back-to-exam">← 返回模拟卷</button>` : ""}
+        ${
+          isMock
+            ? `
+              <button class="btn soft" id="btn-l-prev-item" ${prevEntry ? "" : "disabled"}>← 上一题</button>
+              <button class="btn soft" id="btn-l-next-item" ${nextEntry ? "" : "disabled"}>下一题 →</button>
+              <button class="btn ${trackStatus?.isDone ? "soft" : "primary"}" id="btn-l-toggle-done">
+                ${trackStatus?.isDone ? "✓ 已精听（点此重标待精听）" : "✓ 标记已精听"}
+              </button>
+              <span class="pill ${track.isLocal ? "good" : "n2"}">
+                ${track.isLocal ? `🎵 MP3 精准切句：${escapeHtml(track.mountedAudioName || fileBasename(track.audioFile))}` : "🔊 Edge-TTS 逐句播音"}
+              </span>`
+            : `<span class="pill neutral">旧内置短篇 / 本地音频</span>`
+        }
+      </div>
+      <div class="row-gap" style="flex-wrap:wrap;">
+        ${
+          isMock
+            ? `<label class="btn soft" style="cursor:pointer;font-size:12.5px;">
+                📎 ${track.isLocal ? "更换本题 MP3" : "挂载本题 MP3"}
+                <input type="file" id="input-mock-single-mp3" accept="audio/*" class="hidden" />
+              </label>`
+            : ""
+        }
         <label class="btn soft" style="cursor:pointer;font-size:12.5px;">
-          📎 ${track.isLocal ? "更换本题 MP3" : "挂载本题本地 MP3"}
-          <input type="file" id="input-mock-single-mp3" accept="audio/*" class="hidden" />
+          📦 批量挂 MP3${mountedMp3Count ? ` (${mountedMp3Count})` : ""}
+          <input type="file" id="input-exam-mp3-batch" accept="audio/*" multiple class="hidden" />
         </label>
-      </div>`
-    : "";
+      </div>
+    </div>
+  `;
 
   return `
     ${mockBannerHtml}
     <div class="split-layout">
       <div>
-        <div class="item-list">
-          ${list
-            .map(
-              (t) => `
-            <button class="list-row ${t.id === track.id ? "active" : ""}" data-ltrack="${t.id}">
-              <div class="list-row-top">
-                <span>${escapeHtml(t.title)}</span>
-                <span class="pill ${t.level === "N1" ? "n1" : t.level === "N2" ? "n2" : "good"}">${escapeHtml(t.level)}</span>
+        ${
+          mockPacks.length
+            ? `
+              <div class="card listen-filter-card">
+                ${
+                  mockPacks.length > 1
+                    ? `<select id="select-l-pack" class="select-pill" style="width:100%;margin-bottom:8px;">
+                        <option value="ALL" ${ui.listenPackFilter === "ALL" ? "selected" : ""}>全部已导入模拟卷 (${mockPacks.length})</option>
+                        ${mockPacks.map((p) => `<option value="${escapeHtml(p.id)}" ${ui.listenPackFilter === p.id ? "selected" : ""}>${escapeHtml(p.title)}</option>`).join("")}
+                      </select>`
+                    : `<div class="muted" style="font-size:12px;margin-bottom:6px;font-weight:700;">${escapeHtml(mockPacks[0].title)}</div>`
+                }
+                <div class="listen-filter-row">
+                  <button class="filter-chip ${ui.listenStatusFilter === "ALL" ? "active" : ""}" data-lstatus="ALL">全部 ${studio.counts.all}</button>
+                  <button class="filter-chip ${ui.listenStatusFilter === "todo" ? "active" : ""}" data-lstatus="todo">待精听 ${studio.counts.todo}</button>
+                  <button class="filter-chip ${ui.listenStatusFilter === "wrong" ? "active" : ""}" data-lstatus="wrong">错题 ${studio.counts.wrong}</button>
+                  <button class="filter-chip ${ui.listenStatusFilter === "done" ? "active" : ""}" data-lstatus="done">已精听 ${studio.counts.done}</button>
+                </div>
+                <div class="listen-filter-row mt-8">
+                  ${["ALL", "1", "2", "3", "4", "5"]
+                    .map(
+                      (m) => `<button class="filter-chip ${String(ui.listenMondaiFilter) === m ? "active" : ""}" data-lmondai="${m}">${m === "ALL" ? "全题型" : `問${m}`}</button>`
+                    )
+                    .join("")}
+                </div>
               </div>
-              <div class="list-row-sub">${escapeHtml(t.category || "精听")} · ${t.sentences.length} 句</div>
-            </button>`
-            )
-            .join("")}
-        </div>
 
-        <div class="card mt-12" style="padding:16px;">
-          <div style="font-size:13.5px;font-weight:700;margin-bottom:6px;">导入本地音频 + LRC/SRT</div>
-          <p class="muted" style="margin:0 0 10px;font-size:12px;">导入自己的 JLPT 真题听力 MP3 与字幕，自动切句精听并标注振假名。</p>
-          <div style="display:flex;flex-direction:column;gap:8px;">
+              <div class="item-list mt-10 listen-mock-list">
+                ${
+                  studio.items.length
+                    ? studio.items
+                        .map((e) => {
+                          const hasMp3 = Boolean(matchAudioFileToItem(e.item, mockAudioMap));
+                          return `
+                            <button class="list-row ${e.trackId === track.id ? "active" : ""}" data-lmock-pack="${escapeHtml(e.pack.id)}" data-lmock-item="${escapeHtml(e.item.id)}">
+                              <div class="list-row-top">
+                                <span style="font-size:13px;">${escapeHtml(e.item.trackTitle || `問題${e.mondai} ${e.item.itemNumber}番`)}</span>
+                                <span class="pill ${e.isDone ? "good" : e.isWrong ? "n1" : "warn"}" style="flex-shrink:0;">
+                                  ${e.isDone ? "已精听" : e.isWrong ? "错题" : "待精听"}
+                                </span>
+                              </div>
+                              <div class="list-row-sub">
+                                ${escapeHtml(e.pack.level)} · 問${e.mondai} · ${e.item.sentences.length} 句${hasMp3 ? " · 🎵 MP3" : ""}
+                              </div>
+                            </button>`;
+                        })
+                        .join("")
+                    : `<div class="card muted" style="font-size:13px;padding:16px;text-align:center;">当前筛选下暂无听力题，试试切换到「全部」。</div>`
+                }
+              </div>`
+            : `
+              <div class="card" style="padding:18px;text-align:center;">
+                <div style="font-size:26px;margin-bottom:6px;">🎧</div>
+                <div style="font-weight:700;margin-bottom:4px;">还没有导入模拟卷</div>
+                <p class="muted" style="font-size:12.5px;margin:0 0 12px;">导入 <code>n2-mock-01.json</code> 后，这里会自动收编全套 30 段模考听力并开启盲听闭环。</p>
+                <label class="btn primary full" style="cursor:pointer;">
+                  ＋ 导入模拟卷 JSON
+                  <input type="file" id="input-exam-import" accept=".json,application/json" multiple class="hidden" />
+                </label>
+              </div>`
+        }
+
+        <details class="card mt-12 listen-legacy-drawer">
+          <summary>其他练习 / 本地字幕与旧内置短篇 (${legacyList.length})</summary>
+          <div class="item-list mt-10">
+            ${legacyList
+              .map(
+                (t) => `
+              <button class="list-row ${t.id === track.id ? "active" : ""}" data-ltrack="${t.id}">
+                <div class="list-row-top">
+                  <span>${escapeHtml(t.title)}</span>
+                  <span class="pill ${t.level === "N1" ? "n1" : t.level === "N2" ? "n2" : "good"}">${escapeHtml(t.level)}</span>
+                </div>
+                <div class="list-row-sub">${escapeHtml(t.category || "精听")} · ${t.sentences.length} 句</div>
+              </button>`
+              )
+              .join("")}
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
             <label class="btn soft full" style="cursor:pointer;font-size:12.5px;">
               1. 选择本地音频 (MP3/WAV)
               <input type="file" id="input-local-audio" accept="audio/*" class="hidden" />
@@ -2392,19 +2704,24 @@ function renderListening() {
               <input type="file" id="input-local-sub" accept=".lrc,.srt,.txt" class="hidden" />
             </label>
           </div>
-        </div>
+        </details>
       </div>
 
       <div class="card">
-        <div class="row-gap" style="justify-content:space-between;margin-bottom:10px;">
+        <div class="row-gap" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
           <div>
             <h2 class="shiny-text" style="margin:0;font-size:20px;">${escapeHtml(track.title)}</h2>
-            <div class="muted">${escapeHtml(track.summary || "")}</div>
+            <div class="muted" style="font-size:13px;">${escapeHtml(track.summary || "")}</div>
           </div>
-          <span class="pill ${track.level === "N1" ? "n1" : "n2"}">${escapeHtml(track.level)}</span>
+          <div class="row-gap">
+            ${trackStatus?.isWrong ? `<span class="pill n1">错题关联</span>` : ""}
+            <span class="pill ${track.level === "N1" ? "n1" : "n2"}">${escapeHtml(track.level)}</span>
+          </div>
         </div>
 
-        <div class="listen-controls">
+        ${renderStudioQuestionCard(track)}
+
+        <div class="listen-controls mt-10">
           <button class="btn primary" id="btn-l-play-all">▶ 连播全文</button>
           <button class="btn" id="btn-l-play-one">🔊 单句 (Space)</button>
           <button class="btn" id="btn-l-stop">■ 停止</button>
@@ -2425,6 +2742,7 @@ function renderListening() {
           ${track.sentences
             .map((s, idx) => {
               const isAct = idx === ui.listenSentenceIdx;
+              const isKey = keySentSet.has(idx);
               const plain = stripRuby(s.jp);
               let jpHtml = s.kakasiHtml || renderRuby(s.jp, true);
               if (ui.listenDictation && isAct && s.blank) {
@@ -2432,9 +2750,9 @@ function renderListening() {
                 jpHtml = escapeHtml(masked);
               }
               return `
-                <div class="sentence-card ${isAct ? "active" : ""}" data-sidx="${idx}">
+                <div class="sentence-card ${isAct ? "active" : ""} ${isKey ? "is-key-sent" : ""}" data-sidx="${idx}">
                   <div class="sentence-head">
-                    <strong>#${idx + 1} · ${escapeHtml(s.speaker || "朗读")}</strong>
+                    <strong>#${idx + 1} · ${escapeHtml(s.speaker || "朗读")}${isKey ? ` <span class="pill good" style="margin-left:6px;padding:1px 7px;font-size:11px;">答案关键句</span>` : ""}</strong>
                     <span>${
                       s.start !== undefined
                         ? `${Number(s.start).toFixed(1)}s${s.end !== undefined ? `–${Number(s.end).toFixed(1)}s` : ""}`
@@ -2801,7 +3119,7 @@ function playExamListeningItem(pack, item) {
   step(0);
 }
 
-function openMockItemInListening(pack, item, { fromExam = true } = {}) {
+function openMockItemInListening(pack, item, { fromExam = true, mondai = null, mondaiTitle = "" } = {}) {
   if (!item || !Array.isArray(item.sentences) || !item.sentences.length) {
     toast("该听力题缺少逐句数据，无法进入精听");
     return;
@@ -2810,24 +3128,13 @@ function openMockItemInListening(pack, item, { fromExam = true } = {}) {
   ui.examTimerRunning = false;
   syncExamTimerInterval();
 
-  const matched = matchAudioFileToItem(item, mockAudioMap);
-  const track = mapListeningItemToTrack(pack, item, {
-    audioUrl: matched?.url || null,
-    audioFileName: matched?.name || ""
-  });
-  ui.mockTrack = track;
-  ui.listenTrackId = track.id;
-  ui.listenSentenceIdx = 0;
-  ui.listenDictInput = "";
-  ui.listenDictResult = null;
-  ui.examReturnPackId = fromExam && pack?.id ? pack.id : null;
-  if (matched?.url) {
-    attachLocalAudioElement(matched.url, { revokePrev: false });
-  } else {
-    attachLocalAudioElement(null, { revokePrev: false });
-  }
-  switchView("listening");
-  toast(`已载入「${item.trackTitle || track.title}」到精听工作台${matched ? "（本地 MP3 精准切句）" : ""}`);
+  ui.listenPackFilter = pack?.id ? pack.id : "ALL";
+  ui.listenStatusFilter = "ALL";
+  ui.listenMondaiFilter = "ALL";
+  selectMockTrackInCabin(pack, item, { mondai, mondaiTitle, fromExam });
+  ui.examMainTab = "listening";
+  switchView("exam");
+  toast(`已载入「${item.trackTitle || ui.mockTrack?.title}」到听力训练舱${ui.mockTrack?.isLocal ? "（本地 MP3 精准切句）" : ""}`);
 }
 
 function submitActiveExam() {
@@ -3124,6 +3431,11 @@ function renderExamWorkspace(pack) {
                         </button>`
                       : `<span class="pill good">🎉 本卷满分，无错题！</span>`
                   }
+                  ${
+                    g.wrongQuestions.some((w) => w.section === "listening")
+                      ? `<button class="btn soft" id="btn-exam-jump-listen-wrongs">🎧 精听本卷听力错题 →</button>`
+                      : ""
+                  }
                   <button class="btn soft" id="btn-exam-jump-wrongs">去错题本复盘 →</button>
                 </div>
               </div>
@@ -3288,6 +3600,7 @@ function renderExamWorkspace(pack) {
                 .map((item) => {
                   const matched = matchAudioFileToItem(item, mockAudioMap);
                   const isPlaying = ui.examPlayingItemId === item.id;
+                  const lStat = getMockListeningStatus(pack.id, item);
                   const hideOpts =
                     item.hasPrintedOptions === false &&
                     ui.examMode === "exam" &&
@@ -3319,6 +3632,9 @@ function renderExamWorkspace(pack) {
                                 ? `<span class="pill warn">无印刷选项</span>`
                                 : ""
                             }
+                            <span class="pill ${lStat.isDone ? "good" : lStat.isWrong ? "n1" : "neutral"}">
+                              ${lStat.isDone ? "✓ 已精听" : lStat.isWrong ? "⏳ 错题待精听" : "待精听"}
+                            </span>
                             ${
                               matched
                                 ? `<span class="pill good">🎵 本地 MP3</span>`
@@ -3431,8 +3747,22 @@ function renderExamWorkspace(pack) {
 }
 
 function renderExam() {
+  const studioCounts = buildListeningStudioItems(
+    mockPacks,
+    state.mockWrongBank || [],
+    state.listenCompleted || {}
+  ).counts;
+  const mainTabsHtml = `
+    <div class="subtabs exam-main-tabs" style="margin-bottom:12px;">
+      <button class="subtab ${ui.examMainTab === "papers" ? "active" : ""}" data-exam-main="papers">📝 模拟卷 (${mockPacks.length})</button>
+      <button class="subtab ${ui.examMainTab === "listening" ? "active" : ""}" data-exam-main="listening">🎧 听力训练舱 (${studioCounts.all}${studioCounts.wrong ? ` · ${studioCounts.wrong} 错题` : ""})</button>
+    </div>
+  `;
+  if (ui.examMainTab === "listening") {
+    return `${mainTabsHtml}${renderListening()}`;
+  }
   const pack = getActiveExamPack();
-  return pack ? renderExamWorkspace(pack) : renderExamLobby();
+  return `${mainTabsHtml}${pack ? renderExamWorkspace(pack) : renderExamLobby()}`;
 }
 
 // ===== View 6: Notebook & Wrong Bank & Import =====
@@ -3520,6 +3850,11 @@ function renderNotebook() {
                                   <span class="pill ${w.level === "N1" ? "n1" : "n2"}">${escapeHtml(w.level || "N2")}</span>
                                   <span class="pill warn">${escapeHtml(secLabel[w.section] || w.section || "模考")}</span>
                                   <span class="pill neutral">${escapeHtml(w.packTitle || w.packId)} · #${escapeHtml(String(w.displayNo || w.number))}</span>
+                                  ${
+                                    w.section === "listening"
+                                      ? `<span class="pill ${w.listenDoneAt ? "good" : "n1"}">${w.listenDoneAt ? "✓ 已精听" : "⏳ 待精听"}</span>`
+                                      : ""
+                                  }
                                 </div>
                                 <div class="row-gap">
                                   ${
@@ -3717,7 +4052,7 @@ function render() {
   // Keep Vocab crisp & blur-free; Soft Aurora only on Listening ambient stage
   const stage = document.getElementById("workspace-stage");
   if (stage) {
-    stage.classList.toggle("stage-aurora", currentView === "listening");
+    stage.classList.toggle("stage-aurora", isListeningStudioActive());
   }
 
   const root = document.getElementById("app-content");
@@ -4279,6 +4614,148 @@ function bindViewEvents(root) {
     });
   }
 
+  // Exam main tab switch (模拟卷 | 听力训练舱)
+  root.querySelectorAll("[data-exam-main]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      stopExamPlayback();
+      audioEngine.stop();
+      if (ui.localAudioEl) ui.localAudioEl.pause();
+      ui.examMainTab = b.dataset.examMain;
+      if (ui.examMainTab === "listening" && ui.examTimerRunning) {
+        ui.examTimerRunning = false;
+        syncExamTimerInterval();
+      }
+      render();
+    });
+  });
+
+  // Training Cabin queue filters, navigation & inline quiz events
+  const lPackSel = document.getElementById("select-l-pack");
+  if (lPackSel) {
+    lPackSel.addEventListener("change", () => {
+      sfx("tap");
+      audioEngine.stop();
+      ui.listenPackFilter = lPackSel.value;
+      ui.mockTrack = null;
+      render();
+    });
+  }
+  root.querySelectorAll("[data-lstatus]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      audioEngine.stop();
+      ui.listenStatusFilter = b.dataset.lstatus;
+      render();
+    });
+  });
+  root.querySelectorAll("[data-lmondai]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      audioEngine.stop();
+      ui.listenMondaiFilter = b.dataset.lmondai;
+      render();
+    });
+  });
+  root.querySelectorAll("[data-lmock-pack]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      audioEngine.stop();
+      const pid = b.dataset.lmockPack;
+      const iid = b.dataset.lmockItem;
+      const pack = mockPacks.find((p) => p.id === pid);
+      if (!pack) return;
+      for (const m of pack.sections.listening || []) {
+        const item = (m.items || []).find((it) => it.id === iid);
+        if (item) {
+          selectMockTrackInCabin(pack, item, { mondai: m.mondai, mondaiTitle: m.title });
+          render();
+          return;
+        }
+      }
+    });
+  });
+  const navCabin = (delta) => {
+    const studio = buildListeningStudioItems(
+      mockPacks,
+      state.mockWrongBank || [],
+      state.listenCompleted || {},
+      { packId: ui.listenPackFilter, status: ui.listenStatusFilter, mondai: ui.listenMondaiFilter }
+    );
+    const track = getActiveListeningTrack();
+    const idx = studio.items.findIndex((e) => e.trackId === track.id);
+    const target = studio.items[idx + delta];
+    if (!target) return;
+    sfx("tap");
+    audioEngine.stop();
+    selectMockTrackInCabin(target.pack, target.item, {
+      mondai: target.mondai,
+      mondaiTitle: target.mondaiTitle
+    });
+    render();
+  };
+  document.getElementById("btn-l-prev-item")?.addEventListener("click", () => navCabin(-1));
+  document.getElementById("btn-l-next-item")?.addEventListener("click", () => navCabin(1));
+  document.getElementById("btn-l-toggle-done")?.addEventListener("click", () => {
+    const track = getActiveListeningTrack();
+    if (!track?.isMockTrack) return;
+    const st = getMockListeningStatus(track.mockPackId, { id: track.mockItemId, questions: track.questions });
+    const nextDone = !st.isDone;
+    setMockListeningDone(track, nextDone);
+    sfx(nextDone ? "success" : "tap");
+    toast(nextDone ? "✓ 已标记为已精听" : "已重新标为待精听");
+    render();
+  });
+  document.getElementById("btn-l-peek-script")?.addEventListener("click", () => {
+    sfx("flip");
+    ui.listenShowText = true;
+    ui.listenShowCn = true;
+    render();
+  });
+  root.querySelectorAll("[data-l-quiz-opt]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const qid = b.dataset.lQuizOpt;
+      const optIdx = Number(b.dataset.optIdx);
+      const track = getActiveListeningTrack();
+      if (!track?.isMockTrack) return;
+      const q = (track.questions || []).find((x) => x.id === qid);
+      if (!q) return;
+      ui.listenQuizAnswers[qid] = optIdx;
+      // Sync back to active exam session if same pack
+      if (ui.examPackId === track.mockPackId) {
+        ui.examAnswers[qid] = optIdx;
+      }
+      const ok = optIdx === Number(q.answer);
+      sfx(ok ? "success" : "wrong");
+      ui.listenShowText = true;
+      ui.listenShowCn = true;
+      if (!ok) {
+        const pack = mockPacks.find((p) => p.id === track.mockPackId) || { id: track.mockPackId, level: track.level, title: track.mockPackId };
+        upsertListeningQuestionToWrongBank(pack, {
+          id: track.mockItemId,
+          mondai: track.mondai,
+          mondaiTitle: track.mondaiTitle,
+          trackTitle: track.trackTitle || track.title,
+          category: track.category,
+          audioFile: track.audioFile,
+          sentences: track.sentences
+        }, q, optIdx);
+      }
+      render();
+    });
+  });
+  root.querySelectorAll("[data-l-remove-wrong]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const uid = b.dataset.lRemoveWrong;
+      state.mockWrongBank = (state.mockWrongBank || []).filter((w) => w.id !== uid);
+      persistState(state);
+      updateBadges();
+      sfx("success");
+      toast("已从错题本移除！");
+      render();
+    });
+  });
+
   // Local Audio + Subtitle Import
   const backToExam = document.getElementById("btn-back-to-exam");
   if (backToExam) {
@@ -4287,6 +4764,7 @@ function bindViewEvents(root) {
         ui.examPackId = ui.examReturnPackId;
         ui.examTab = "listening";
       }
+      ui.examMainTab = "papers";
       switchView("exam");
     });
   }
@@ -4562,6 +5040,16 @@ function bindViewEvents(root) {
     ui.notebookWrongFilter = "mock";
     switchView("notebook");
   });
+  document.getElementById("btn-exam-jump-listen-wrongs")?.addEventListener("click", () => {
+    const pack = getActiveExamPack();
+    if (!ui.examWrongSaved) saveExamWrongsToNotebook();
+    ui.listenPackFilter = pack?.id || "ALL";
+    ui.listenStatusFilter = "wrong";
+    ui.listenMondaiFilter = "ALL";
+    ui.mockTrack = null;
+    ui.examMainTab = "listening";
+    render();
+  });
   root.querySelectorAll("[data-exam-scroll]").forEach((b) => {
     b.addEventListener("click", () => {
       const target = document.getElementById(`exam-q-${b.dataset.examScroll}`);
@@ -4621,7 +5109,7 @@ function bindViewEvents(root) {
       for (const m of pack.sections.listening || []) {
         const item = (m.items || []).find((it) => it.id === itemId);
         if (item) {
-          openMockItemInListening(pack, item, { fromExam: true });
+          openMockItemInListening(pack, item, { fromExam: true, mondai: m.mondai, mondaiTitle: m.title });
           return;
         }
       }
@@ -4662,17 +5150,30 @@ function bindViewEvents(root) {
       const wid = b.dataset.nbMockListen;
       const w = (state.mockWrongBank || []).find((x) => x.id === wid);
       if (!w || !w.sentences?.length) return;
+      const pack = mockPacks.find((p) => p.id === w.packId) || { id: w.packId, level: w.level, title: w.packTitle || w.packId };
+      let matchedItem = null;
+      let matchedMondai = null;
+      let matchedTitle = w.mondaiTitle || "";
+      for (const m of pack.sections?.listening || []) {
+        const hit = (m.items || []).find((it) => it.id === w.itemId || (it.questions || []).some((q) => q.id === w.qid));
+        if (hit) {
+          matchedItem = hit;
+          matchedMondai = m.mondai;
+          matchedTitle = m.title || matchedTitle;
+          break;
+        }
+      }
       openMockItemInListening(
-        { id: w.packId, level: w.level },
-        {
+        pack,
+        matchedItem || {
           id: w.itemId || w.qid,
           trackTitle: w.trackTitle || `${w.mondaiTitle} #${w.displayNo}`,
           category: w.category || "聴解",
           audioFile: w.audioFile || "",
           sentences: w.sentences,
-          questions: [{ prompt: w.stem }]
+          questions: [{ id: w.qid, number: w.number, prompt: w.stem, options: w.options || [], answer: w.answer, explain: w.explain || "" }]
         },
-        { fromExam: false }
+        { fromExam: false, mondai: matchedMondai, mondaiTitle: matchedTitle }
       );
     });
   });
@@ -4719,6 +5220,10 @@ function bindViewEvents(root) {
 function switchView(view) {
   sfx("tap");
   stopExamPlayback();
+  if (view === "listening") {
+    ui.examMainTab = "listening";
+    view = "exam";
+  }
   if (view !== "exam" && ui.examTimerRunning) {
     ui.examTimerRunning = false;
     syncExamTimerInterval();
@@ -5452,7 +5957,7 @@ async function init() {
           nextQuiz();
         }
       }
-    } else if (currentView === "listening") {
+    } else if (isListeningStudioActive()) {
       const track = getActiveListeningTrack();
       if (e.code === "Space") {
         e.preventDefault();

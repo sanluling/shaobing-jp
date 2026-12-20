@@ -1,5 +1,5 @@
 // JLPT Exam Pack (jlpt-exam-pack-v1) parser, IndexedDB store, grader, rich renderer, and listening mapper
-import { escapeHtml, renderRuby } from "./lib.js";
+import { escapeHtml, renderRuby, stripRuby } from "./lib.js";
 
 export const MOCK_SCHEMA_VERSION = "jlpt-exam-pack-v1";
 const IDB_NAME = "shaobing-jp-mock-packs";
@@ -263,7 +263,11 @@ export function gradeExamPack(pack, answersMap = {}, elapsedSec = 0) {
   };
 }
 
-export function mapListeningItemToTrack(pack, item, { audioUrl = null, audioFileName = "" } = {}) {
+export function mapListeningItemToTrack(
+  pack,
+  item,
+  { audioUrl = null, audioFileName = "", mondai = null, mondaiTitle = "" } = {}
+) {
   const packId = pack?.id || "mock";
   const level = pack?.level || "N2";
   const titlePrefix = String(packId).toUpperCase();
@@ -272,9 +276,15 @@ export function mapListeningItemToTrack(pack, item, { audioUrl = null, audioFile
     id: `mock:${packId}:${item.id}`,
     level,
     title: `${titlePrefix} · ${trackTitle}`,
+    trackTitle,
     category: item?.category || "模擬聴解",
     summary: (item?.questions || []).map((q) => q.prompt || q.stem).filter(Boolean).join(" / "),
     sentences: (item?.sentences || []).map((s) => ({ ...s })),
+    questions: (item?.questions || []).map((q) => ({ ...q })),
+    mondai: mondai ?? item?.mondai ?? null,
+    mondaiTitle: mondaiTitle || item?.mondaiTitle || "",
+    itemNumber: item?.itemNumber ?? null,
+    hasPrintedOptions: item?.hasPrintedOptions !== false,
     isLocal: Boolean(audioUrl),
     isMockTrack: true,
     mockPackId: packId,
@@ -283,6 +293,94 @@ export function mapListeningItemToTrack(pack, item, { audioUrl = null, audioFile
     mountedAudioName: audioFileName || "",
     mountedAudioUrl: audioUrl || ""
   };
+}
+
+// Highlight transcript sentences quoted inside explanation text (「…」)
+export function findKeySentenceIndices(item) {
+  const sents = item?.sentences || [];
+  if (!sents.length) return [];
+  const quotes = [];
+  for (const q of item?.questions || []) {
+    const exp = String(q?.explain || "");
+    const re = /「([^「」]{2,})」/g;
+    let m;
+    while ((m = re.exec(exp)) !== null) {
+      for (const seg of m[1].split(/[〜～…・]+/)) {
+        const clean = seg.replace(/[\s。、！？]/g, "");
+        if (clean.length >= 3) quotes.push(clean);
+      }
+    }
+  }
+  if (!quotes.length) return [];
+  const matched = [];
+  sents.forEach((s, idx) => {
+    const plain = stripRuby(s.jp || "").replace(/[\s。、！？]/g, "");
+    if (!plain) return;
+    if (quotes.some((qt) => plain.includes(qt))) {
+      matched.push(idx);
+    }
+  });
+  return matched;
+}
+
+export function buildListeningStudioItems(
+  packs = [],
+  wrongBank = [],
+  listenCompleted = {},
+  { packId = "ALL", status = "ALL", mondai = "ALL" } = {}
+) {
+  const wrongs = Array.isArray(wrongBank) ? wrongBank : [];
+  const doneMap = listenCompleted && typeof listenCompleted === "object" ? listenCompleted : {};
+  const allEntries = [];
+
+  for (const pack of sortExamPacks(packs)) {
+    if (packId !== "ALL" && pack.id !== packId) continue;
+    for (const m of pack?.sections?.listening || []) {
+      if (mondai !== "ALL" && Number(m.mondai) !== Number(mondai)) continue;
+      for (const item of m.items || []) {
+        const trackId = `mock:${pack.id}:${item.id}`;
+        const qIds = new Set((item.questions || []).map((q) => q.id));
+        const wrongEntries = wrongs.filter(
+          (w) =>
+            w &&
+            w.section === "listening" &&
+            w.packId === pack.id &&
+            (w.itemId === item.id || qIds.has(w.qid))
+        );
+        const isWrong = wrongEntries.length > 0;
+        const isDone = isWrong
+          ? wrongEntries.every((w) => Boolean(w.listenDoneAt))
+          : Boolean(doneMap[trackId]);
+        allEntries.push({
+          trackId,
+          pack,
+          mondai: Number(m.mondai),
+          mondaiTitle: m.title || `問題 ${m.mondai}`,
+          item,
+          isWrong,
+          wrongEntries,
+          isDone,
+          isTodo: !isDone
+        });
+      }
+    }
+  }
+
+  const counts = {
+    all: allEntries.length,
+    todo: allEntries.filter((e) => e.isTodo).length,
+    wrong: allEntries.filter((e) => e.isWrong).length,
+    done: allEntries.filter((e) => e.isDone).length
+  };
+
+  const items = allEntries.filter((e) => {
+    if (status === "todo") return e.isTodo;
+    if (status === "wrong") return e.isWrong;
+    if (status === "done") return e.isDone;
+    return true;
+  });
+
+  return { items, counts };
 }
 
 export function matchAudioFileToItem(item, audioMap = {}) {
