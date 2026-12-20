@@ -47,6 +47,21 @@ import {
   bindScrubSliders
 } from "/motion.js";
 import { initDebugMode } from "/debug.js";
+import {
+  validateAndNormalizeExamPack,
+  sortExamPacks,
+  collectExamQuestions,
+  gradeExamPack,
+  mapListeningItemToTrack,
+  matchAudioFileToItem,
+  fileBasename,
+  renderExamRichText,
+  renderExamPassageParagraphs,
+  formatExamClock,
+  loadMockPacksFromDb,
+  saveMockPacksToDb,
+  deleteMockPackFromDb
+} from "/mock_exam.js";
 
 const VIEW_TITLES = {
   dashboard: "备考看板",
@@ -54,6 +69,7 @@ const VIEW_TITLES = {
   grammar: "语法与刷题",
   listening: "精听与听抄",
   reading: "阅读与划词",
+  exam: "JLPT 模拟卷",
   notebook: "生词与错题本"
 };
 
@@ -64,6 +80,11 @@ let vocabCatalogLoaded = false;
 let unmountSphere = null;
 let vocabSwapTimer = null;
 let debugCtrl = null;
+let mockPacks = [];
+const mockAudioMap = {};
+let examTimerHandle = null;
+let examPlayToken = 0;
+let examInlineAudioEl = null;
 
 // Ephemeral UI states per view
 const ui = {
@@ -113,7 +134,25 @@ const ui = {
   listenDictResult: null,
   localAudioUrl: null,
   localAudioEl: null,
+  localAudioMode: "single", // single | all
   localTrack: null,
+  mockTrack: null,
+  examReturnPackId: null,
+  examPackId: null,
+  examTab: "language", // language | reading | listening
+  examMode: "exam", // exam | practice
+  examAnswers: {},
+  examSubmitted: false,
+  examGrade: null,
+  examWrongSaved: false,
+  examRevealedHiddenOpts: {},
+  examShownCn: {},
+  examExpandedHistory: {},
+  examTimerRunning: false,
+  examTimerMode: "written", // written | listening
+  examRemainingSec: 105 * 60,
+  examElapsedSec: 0,
+  examPlayingItemId: null,
   recording: false,
   mediaRecorder: null,
   shadowBlobUrl: null,
@@ -124,7 +163,9 @@ const ui = {
   readingAns: null,
   customText: "",
   customLinesHtml: "",
-  notebookTab: "vocab" // vocab | wrong | import
+  notebookTab: "vocab", // vocab | wrong | import
+  notebookWrongFilter: "ALL", // ALL | mock | builtin
+  notebookMockAttempts: {}
 };
 
 const sfx = (type) => playSfx(type, state?.sfxVolume ?? 0.35);
@@ -557,13 +598,16 @@ function toast(msg) {
 function updateBadges() {
   const dueVocab = getVocabDailyQueue().queue.length;
   const dueGrammar = getGrammarDailyQueue().queue.length;
-  const nbCount = (state.starredVocab?.length || 0) + (state.wrongQuizIds?.length || 0);
+  const wrongTotal = (state.wrongQuizIds?.length || 0) + (state.mockWrongBank?.length || 0);
+  const nbCount = (state.starredVocab?.length || 0) + wrongTotal;
 
   const bv = document.getElementById("badge-vocab");
   const bg = document.getElementById("badge-grammar");
+  const be = document.getElementById("badge-exam");
   const bn = document.getElementById("badge-notebook");
   if (bv) bv.textContent = dueVocab ? (dueVocab > 99 ? "99+" : String(dueVocab)) : "";
   if (bg) bg.textContent = dueGrammar ? String(dueGrammar) : "";
+  if (be) be.textContent = mockPacks.length ? String(mockPacks.length) : "";
   if (bn) bn.textContent = nbCount ? String(nbCount) : "";
 }
 
@@ -957,7 +1001,7 @@ function renderDashboard() {
           <div class="kpi-cell">
             <div class="kpi-label">刷题正确率</div>
             <div class="kpi-val tabular">${quizResults.length ? `${quizPct}%` : "—"}</div>
-            <div class="kpi-sub">错题本 ${state.wrongQuizIds.length} 题</div>
+            <div class="kpi-sub">错题本 ${(state.wrongQuizIds?.length || 0) + (state.mockWrongBank?.length || 0)} 题</div>
           </div>
         </div>
 
@@ -2153,11 +2197,63 @@ function nextQuiz() {
 
 // ===== View 4: Listening & Shadowing Studio (Soft Aurora + OTP Dictation Grid) =====
 function getActiveListeningTrack() {
+  if (ui.mockTrack && ui.listenTrackId === ui.mockTrack.id) return ui.mockTrack;
   if (ui.localTrack && ui.listenTrackId === ui.localTrack.id) return ui.localTrack;
   const list = filteredByLevel(LISTENING_DATA);
   const found = list.find((t) => t.id === ui.listenTrackId) || list[0] || LISTENING_DATA[0];
   ui.listenTrackId = found.id;
   return found;
+}
+
+function attachLocalAudioElement(url, { revokePrev = false } = {}) {
+  if (ui.localAudioEl) {
+    ui.localAudioEl.pause();
+  }
+  if (revokePrev && ui.localAudioUrl && !Object.values(mockAudioMap).some((m) => m.url === ui.localAudioUrl)) {
+    URL.revokeObjectURL(ui.localAudioUrl);
+  }
+  ui.localAudioUrl = url;
+  if (!url) {
+    ui.localAudioEl = null;
+    return;
+  }
+  const el = new Audio(url);
+  el.addEventListener("timeupdate", () => {
+    const track = getActiveListeningTrack();
+    if (!track || !track.isLocal) return;
+    const sents = track.sentences || [];
+    const cur = sents[ui.listenSentenceIdx];
+    if (!cur) return;
+    const endTime = Number.isFinite(Number(cur.end)) ? Number(cur.end) : (Number(cur.start) || 0) + 5;
+    const startTime = Number(cur.start) || 0;
+
+    if (ui.localAudioMode === "single") {
+      if (el.currentTime >= endTime) {
+        if (ui.listenLoop && currentView === "listening") {
+          el.currentTime = startTime;
+        } else {
+          el.pause();
+        }
+      }
+    } else if (ui.listenLoop && currentView === "listening") {
+      if (el.currentTime >= endTime) {
+        el.currentTime = startTime;
+      }
+    } else {
+      const nextIdx = sents.findIndex((s) => {
+        const st = Number(s.start) || 0;
+        const ed = Number.isFinite(Number(s.end)) ? Number(s.end) : st + 5;
+        return el.currentTime >= st && el.currentTime < ed;
+      });
+      if (nextIdx >= 0 && nextIdx !== ui.listenSentenceIdx && currentView === "listening") {
+        ui.listenSentenceIdx = nextIdx;
+        document.querySelectorAll(".sentence-card").forEach((card) => {
+          card.classList.toggle("active", Number(card.dataset.sidx) === nextIdx);
+        });
+      }
+    }
+  });
+  ui.localAudioEl = el;
 }
 
 function playListeningSentence(idx) {
@@ -2174,11 +2270,14 @@ function playListeningSentence(idx) {
     persistState(state);
   }
 
+  audioEngine.stop();
   if (track.isLocal && ui.localAudioEl) {
+    ui.localAudioMode = "single";
     ui.localAudioEl.playbackRate = ui.listenRate;
-    ui.localAudioEl.currentTime = sent.start || 0;
+    ui.localAudioEl.currentTime = Number(sent.start) || 0;
     ui.localAudioEl.play().catch(() => {});
   } else {
+    if (ui.localAudioEl) ui.localAudioEl.pause();
     const voice = sent.voice || state.voice;
     speakText(sent.jp, {
       voice,
@@ -2196,10 +2295,14 @@ function playListeningSentence(idx) {
 function playAllListeningFrom(startIdx = 0) {
   const track = getActiveListeningTrack();
   if (!track) return;
+  audioEngine.stop();
   if (track.isLocal && ui.localAudioEl) {
+    ui.localAudioMode = "all";
+    ui.listenSentenceIdx = startIdx;
     ui.localAudioEl.playbackRate = ui.listenRate;
-    ui.localAudioEl.currentTime = track.sentences[startIdx]?.start || 0;
+    ui.localAudioEl.currentTime = Number(track.sentences[startIdx]?.start) || 0;
     ui.localAudioEl.play().catch(() => {});
+    render();
     return;
   }
   const step = (idx) => {
@@ -2214,7 +2317,7 @@ function playAllListeningFrom(startIdx = 0) {
         if (ui.listenLoop) {
           setTimeout(() => step(idx), 450);
         } else {
-          setTimeout(() => step(idx + 1), 350);
+          setTimeout(() => step(idx + 1), Math.max(250, Math.round((Number(sent.pause) || 0.35) * 1000)));
         }
       }
     });
@@ -2237,9 +2340,28 @@ function renderOtpCellsHtml(targetLen, currentVal) {
 function renderListening() {
   const list = [...filteredByLevel(LISTENING_DATA)];
   if (ui.localTrack) list.unshift(ui.localTrack);
+  if (ui.mockTrack) list.unshift(ui.mockTrack);
   const track = getActiveListeningTrack();
 
+  const mockBannerHtml = track.isMockTrack
+    ? `
+      <div class="mock-listen-banner">
+        <div class="row-gap" style="flex-wrap:wrap;">
+          ${ui.examReturnPackId ? `<button class="btn soft" id="btn-back-to-exam">← 返回模拟卷</button>` : ""}
+          <span class="pill ${track.isLocal ? "good" : "n2"}">
+            ${track.isLocal ? `🎵 本地 MP3 精准切句：${escapeHtml(track.mountedAudioName || fileBasename(track.audioFile))}` : "🔊 Edge-TTS 逐句播音"}
+          </span>
+          ${track.audioFile && !track.isLocal ? `<span class="muted" style="font-size:12px;">建议音频：<code>${escapeHtml(fileBasename(track.audioFile))}</code></span>` : ""}
+        </div>
+        <label class="btn soft" style="cursor:pointer;font-size:12.5px;">
+          📎 ${track.isLocal ? "更换本题 MP3" : "挂载本题本地 MP3"}
+          <input type="file" id="input-mock-single-mp3" accept="audio/*" class="hidden" />
+        </label>
+      </div>`
+    : "";
+
   return `
+    ${mockBannerHtml}
     <div class="split-layout">
       <div>
         <div class="item-list">
@@ -2313,7 +2435,11 @@ function renderListening() {
                 <div class="sentence-card ${isAct ? "active" : ""}" data-sidx="${idx}">
                   <div class="sentence-head">
                     <strong>#${idx + 1} · ${escapeHtml(s.speaker || "朗读")}</strong>
-                    <span>${s.start !== undefined ? `${s.start.toFixed(1)}s` : (s.voice?.includes("Keita") ? "Keita 男声" : "Nanami 女声")}</span>
+                    <span>${
+                      s.start !== undefined
+                        ? `${Number(s.start).toFixed(1)}s${s.end !== undefined ? `–${Number(s.end).toFixed(1)}s` : ""}`
+                        : (s.voice?.includes("Keita") ? "Keita 男声" : "Nanami 女声")
+                    }</span>
                   </div>
                   <div class="sentence-jp ${ui.listenShowText ? "" : "blurred"}">${jpHtml}</div>
                   ${ui.listenShowCn && s.cn ? `<div class="sentence-cn">${escapeHtml(s.cn)}</div>` : ""}
@@ -2483,15 +2609,843 @@ function renderReading() {
   `;
 }
 
+// ===== View 5.5: JLPT Mock Exam Center (jlpt-exam-pack-v1) =====
+function getActiveExamPack() {
+  if (!ui.examPackId) return null;
+  return mockPacks.find((p) => p.id === ui.examPackId) || null;
+}
+
+function stopExamPlayback() {
+  examPlayToken += 1;
+  audioEngine.stop();
+  if (examInlineAudioEl) {
+    examInlineAudioEl.pause();
+    examInlineAudioEl = null;
+  }
+  ui.examPlayingItemId = null;
+}
+
+function syncExamTimerInterval() {
+  if (examTimerHandle) {
+    clearInterval(examTimerHandle);
+    examTimerHandle = null;
+  }
+  if (!ui.examTimerRunning || !ui.examPackId || ui.examSubmitted) return;
+  examTimerHandle = setInterval(() => {
+    if (!ui.examTimerRunning || !ui.examPackId || ui.examSubmitted) {
+      clearInterval(examTimerHandle);
+      examTimerHandle = null;
+      return;
+    }
+    ui.examElapsedSec += 1;
+    if (ui.examRemainingSec > 0) {
+      ui.examRemainingSec -= 1;
+    }
+    const clockEl = document.getElementById("exam-timer-readout");
+    if (clockEl) {
+      clockEl.textContent = formatExamClock(ui.examRemainingSec);
+      clockEl.classList.toggle("warn", ui.examRemainingSec <= 300);
+    }
+    if (ui.examRemainingSec === 0) {
+      ui.examTimerRunning = false;
+      clearInterval(examTimerHandle);
+      examTimerHandle = null;
+      toast("本场倒计时已结束，可点击交卷判分！");
+      render();
+    }
+  }, 1000);
+}
+
+function openExamPack(packId, mode = "exam") {
+  const pack = mockPacks.find((p) => p.id === packId);
+  if (!pack) return;
+  stopExamPlayback();
+  ui.examPackId = pack.id;
+  ui.examMode = mode;
+  ui.examTab = "language";
+  ui.examAnswers = {};
+  ui.examSubmitted = false;
+  ui.examGrade = null;
+  ui.examWrongSaved = false;
+  ui.examRevealedHiddenOpts = {};
+  ui.examShownCn = {};
+  ui.examTimerMode = "written";
+  ui.examRemainingSec = (pack.timeLimits?.writtenMin || 105) * 60;
+  ui.examElapsedSec = 0;
+  ui.examTimerRunning = mode === "exam";
+  syncExamTimerInterval();
+  render();
+  document.getElementById("app-content")?.scrollTo(0, 0);
+  window.scrollTo(0, 0);
+}
+
+function countMountedAudioForPack(pack) {
+  let matched = 0;
+  let total = 0;
+  for (const m of pack?.sections?.listening || []) {
+    for (const item of m.items || []) {
+      total += 1;
+      if (matchAudioFileToItem(item, mockAudioMap)) matched += 1;
+    }
+  }
+  return { matched, total };
+}
+
+async function importExamPackFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const imported = [];
+  const errors = [];
+  for (const f of files) {
+    try {
+      const parsed = JSON.parse(await f.text());
+      const pack = validateAndNormalizeExamPack(parsed);
+      imported.push(pack);
+    } catch (err) {
+      errors.push(`${f.name}：${err.message || "解析失败"}`);
+    }
+  }
+  if (imported.length) {
+    try {
+      await saveMockPacksToDb(imported);
+    } catch {
+      // Fallback to in-memory list if IndexedDB is blocked in private mode
+    }
+    const byId = new Map(mockPacks.map((p) => [p.id, p]));
+    for (const p of imported) byId.set(p.id, p);
+    mockPacks = sortExamPacks(Array.from(byId.values()));
+    updateBadges();
+    sfx("success");
+    toast(`成功导入 ${imported.length} 套 JLPT 模拟卷！`);
+  }
+  if (errors.length) {
+    sfx("wrong");
+    toast(`部分文件导入失败：${errors[0]}`);
+  }
+  render();
+}
+
+function mountBatchExamMp3Files(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  let count = 0;
+  for (const f of files) {
+    const key = fileBasename(f.name).toLowerCase();
+    if (!key) continue;
+    if (mockAudioMap[key]?.url) URL.revokeObjectURL(mockAudioMap[key].url);
+    mockAudioMap[key] = { url: URL.createObjectURL(f), name: f.name };
+    count += 1;
+  }
+  sfx("success");
+  toast(`已挂载 ${count} 个本地音频，精听与模考将自动按文件名匹配切句！`);
+  render();
+}
+
+function playExamListeningItem(pack, item) {
+  if (!item) return;
+  if (ui.examPlayingItemId === item.id) {
+    stopExamPlayback();
+    render();
+    return;
+  }
+  stopExamPlayback();
+  const token = ++examPlayToken;
+  ui.examPlayingItemId = item.id;
+  render();
+
+  const matched = matchAudioFileToItem(item, mockAudioMap);
+  if (matched?.url) {
+    const el = new Audio(matched.url);
+    el.playbackRate = ui.listenRate || 1.0;
+    el.addEventListener("ended", () => {
+      if (examPlayToken !== token) return;
+      ui.examPlayingItemId = null;
+      examInlineAudioEl = null;
+      render();
+    });
+    examInlineAudioEl = el;
+    el.play().catch(() => {
+      if (examPlayToken === token) {
+        ui.examPlayingItemId = null;
+        render();
+      }
+    });
+    return;
+  }
+
+  const sents = item.sentences || [];
+  if (!sents.length) {
+    ui.examPlayingItemId = null;
+    toast("该题暂无逐句脚本");
+    render();
+    return;
+  }
+  const step = (idx) => {
+    if (examPlayToken !== token || currentView !== "exam") return;
+    if (idx >= sents.length) {
+      ui.examPlayingItemId = null;
+      render();
+      return;
+    }
+    const s = sents[idx];
+    speakText(s.jp, {
+      voice: s.voice || state.voice,
+      rate: ui.listenRate || 1.0,
+      onEnded: () => {
+        if (examPlayToken !== token) return;
+        const delayMs = Math.max(250, Math.round((Number(s.pause) || 0.45) * 1000));
+        setTimeout(() => step(idx + 1), delayMs);
+      }
+    });
+  };
+  step(0);
+}
+
+function openMockItemInListening(pack, item, { fromExam = true } = {}) {
+  if (!item || !Array.isArray(item.sentences) || !item.sentences.length) {
+    toast("该听力题缺少逐句数据，无法进入精听");
+    return;
+  }
+  stopExamPlayback();
+  ui.examTimerRunning = false;
+  syncExamTimerInterval();
+
+  const matched = matchAudioFileToItem(item, mockAudioMap);
+  const track = mapListeningItemToTrack(pack, item, {
+    audioUrl: matched?.url || null,
+    audioFileName: matched?.name || ""
+  });
+  ui.mockTrack = track;
+  ui.listenTrackId = track.id;
+  ui.listenSentenceIdx = 0;
+  ui.listenDictInput = "";
+  ui.listenDictResult = null;
+  ui.examReturnPackId = fromExam && pack?.id ? pack.id : null;
+  if (matched?.url) {
+    attachLocalAudioElement(matched.url, { revokePrev: false });
+  } else {
+    attachLocalAudioElement(null, { revokePrev: false });
+  }
+  switchView("listening");
+  toast(`已载入「${item.trackTitle || track.title}」到精听工作台${matched ? "（本地 MP3 精准切句）" : ""}`);
+}
+
+function submitActiveExam() {
+  const pack = getActiveExamPack();
+  if (!pack) return;
+  stopExamPlayback();
+  ui.examTimerRunning = false;
+  syncExamTimerInterval();
+  const grade = gradeExamPack(pack, ui.examAnswers, ui.examElapsedSec);
+  ui.examSubmitted = true;
+  ui.examGrade = grade;
+  ui.examWrongSaved = false;
+
+  if (!state.mockExamHistory || typeof state.mockExamHistory !== "object") {
+    state.mockExamHistory = {};
+  }
+  const histEntry = {
+    submittedAt: grade.submittedAt,
+    scaledTotal: grade.scaledTotal,
+    maxTotal: grade.maxTotal,
+    passed: grade.passed,
+    elapsedSec: grade.elapsedSec,
+    correctTotal: grade.correctTotal,
+    totalQuestions: grade.totalQuestions,
+    parts: {
+      language: grade.parts.language,
+      reading: grade.parts.reading,
+      listening: grade.parts.listening
+    }
+  };
+  const prev = Array.isArray(state.mockExamHistory[pack.id]) ? state.mockExamHistory[pack.id] : [];
+  state.mockExamHistory[pack.id] = [histEntry, ...prev].slice(0, 20);
+  logStudy("quiz", grade.answeredCount || 1);
+  persistState(state);
+  updateBadges();
+  sfx(grade.passed ? "success" : "flip");
+  toast(`交卷完成！总分 ${grade.scaledTotal}/${grade.maxTotal}${grade.passed ? "（合格）" : ""}`);
+  render();
+  document.getElementById("app-content")?.scrollTo(0, 0);
+  window.scrollTo(0, 0);
+}
+
+function saveExamWrongsToNotebook() {
+  const grade = ui.examGrade;
+  if (!grade || !grade.wrongQuestions?.length) {
+    toast("本卷全对，没有错题需要收录！");
+    return;
+  }
+  if (!Array.isArray(state.mockWrongBank)) state.mockWrongBank = [];
+  const byId = new Map(state.mockWrongBank.map((w) => [w.id, w]));
+  let added = 0;
+  for (const w of grade.wrongQuestions) {
+    if (!byId.has(w.id)) added += 1;
+    byId.set(w.id, w);
+  }
+  state.mockWrongBank = Array.from(byId.values()).sort((a, b) => Number(b.addedAt || 0) - Number(a.addedAt || 0));
+  ui.examWrongSaved = true;
+  persistState(state);
+  updateBadges();
+  sfx("success");
+  toast(`已收录 ${grade.wrongQuestions.length} 道错题到错题本（新增 ${added} 题）！`);
+  render();
+}
+
+function formatShortDate(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function renderExamLobby() {
+  const mountedMp3Count = Object.keys(mockAudioMap).length;
+  return `
+    <div class="card exam-hero-card">
+      <div class="exam-hero-top">
+        <div>
+          <h2 class="shiny-text" style="margin:0 0 6px;font-size:22px;">JLPT 全真模拟卷中心</h2>
+          <p class="muted" style="margin:0;font-size:13.5px;">
+            兼容 <code>jlpt-exam-pack-v1</code> 协议：支持批量导入 JSON 持久保存、106 题分科作答、60/60/60 换算判分、错题收录，以及一键送入精听工作台。
+          </p>
+        </div>
+        <div class="row-gap" style="flex-wrap:wrap;">
+          <label class="btn-dune" style="cursor:pointer;">
+            ＋ 导入模拟卷 JSON（支持多选）
+            <input type="file" id="input-exam-import" accept=".json,application/json" multiple class="hidden" />
+          </label>
+          <label class="btn soft" style="cursor:pointer;">
+            📎 批量挂载本地 MP3${mountedMp3Count ? `（已挂 ${mountedMp3Count}）` : ""}
+            <input type="file" id="input-exam-mp3-batch" accept="audio/*" multiple class="hidden" />
+          </label>
+        </div>
+      </div>
+    </div>
+
+    ${
+      !mockPacks.length
+        ? `
+      <div class="card mt-16 exam-empty-card">
+        <div style="font-size:32px;margin-bottom:8px;">📝</div>
+        <div style="font-weight:700;font-size:16px;margin-bottom:6px;">还没有导入模拟卷</div>
+        <p class="muted" style="margin:0 0 14px;max-width:460px;">
+          点击上方「导入模拟卷 JSON」，选择 <code>n2-mock-01.json</code> 等试卷包即可永久保存在浏览器 IndexedDB 中，刷新不丢失。
+        </p>
+      </div>`
+        : `
+      <div class="exam-pack-grid mt-16">
+        ${mockPacks
+          .map((pack) => {
+            const st = pack._stats || {};
+            const hist = Array.isArray(state.mockExamHistory?.[pack.id]) ? state.mockExamHistory[pack.id] : [];
+            const latest = hist[0] || null;
+            const best = hist.reduce((acc, cur) => (!acc || cur.scaledTotal > acc.scaledTotal ? cur : acc), null);
+            const mp3 = countMountedAudioForPack(pack);
+            const showHist = !!ui.examExpandedHistory[pack.id];
+            return `
+              <div class="card exam-pack-card">
+                <div class="row-gap" style="justify-content:space-between;align-items:flex-start;gap:10px;">
+                  <div class="row-gap" style="flex-wrap:wrap;gap:6px;">
+                    <span class="pill neutral">#${String(pack.order).padStart(2, "0")}</span>
+                    <span class="pill ${pack.level === "N1" ? "n1" : pack.level === "N2" ? "n2" : "good"}">${escapeHtml(pack.level)}</span>
+                    <span class="pill warn">${escapeHtml(pack.tier || "标准模拟")}</span>
+                    ${mp3.matched ? `<span class="pill good">🎵 ${mp3.matched}/${mp3.total} MP3</span>` : ""}
+                  </div>
+                  <button class="btn soft exam-del-btn" data-exam-del="${escapeHtml(pack.id)}" title="删除此模拟卷">删除</button>
+                </div>
+
+                <h3 style="margin:10px 0 4px;font-size:17px;">${escapeHtml(pack.title)}</h3>
+                ${pack.description ? `<p class="muted" style="margin:0 0 10px;font-size:12.5px;line-height:1.5;">${escapeHtml(pack.description)}</p>` : ""}
+
+                <div class="exam-meta-strip">
+                  <span>言語知識 <strong>${st.languageCount ?? 54}</strong></span>
+                  <span>読解 <strong>${st.readingCount ?? 21}</strong></span>
+                  <span>聴解 <strong>${st.listeningCount ?? 31}</strong> 问</span>
+                  <span>笔试 ${pack.timeLimits?.writtenMin || 105}m · 听解 ${pack.timeLimits?.listeningMin || 50}m</span>
+                </div>
+
+                <div class="exam-hist-summary">
+                  ${
+                    latest
+                      ? `
+                        <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;">
+                          <span>
+                            最高 <strong>${best.scaledTotal}/${best.maxTotal}</strong> · 最近 <strong>${latest.scaledTotal}/${latest.maxTotal}</strong>
+                            <span class="pill ${latest.passed ? "good" : "n1"}" style="margin-left:4px;">${latest.passed ? "合格" : "未合格"}</span>
+                          </span>
+                          <button class="btn soft" style="padding:4px 10px;font-size:12px;" data-exam-hist-toggle="${escapeHtml(pack.id)}">
+                            ${showHist ? "收起记录" : `历史成绩 (${hist.length})`}
+                          </button>
+                        </div>
+                      `
+                      : `<span class="muted" style="font-size:12.5px;">尚未交卷记录</span>`
+                  }
+                </div>
+
+                ${
+                  showHist && hist.length
+                    ? `
+                      <div class="exam-hist-list">
+                        ${hist
+                          .slice(0, 8)
+                          .map(
+                            (h) => `
+                          <div class="exam-hist-row">
+                            <span>${formatShortDate(h.submittedAt)}</span>
+                            <span>言 ${h.parts?.language?.scaled ?? 0} / 读 ${h.parts?.reading?.scaled ?? 0} / 听 ${h.parts?.listening?.scaled ?? 0}</span>
+                            <strong>${h.scaledTotal}/${h.maxTotal}</strong>
+                            <span class="${h.passed ? "exam-pass-txt" : "exam-fail-txt"}">${h.passed ? "合格" : "未达线"}</span>
+                          </div>`
+                          )
+                          .join("")}
+                      </div>`
+                    : ""
+                }
+
+                <div class="row-gap mt-12" style="flex-wrap:wrap;">
+                  <button class="btn primary" data-exam-open="${escapeHtml(pack.id)}" data-exam-mode="exam">📝 全真模考</button>
+                  <button class="btn soft" data-exam-open="${escapeHtml(pack.id)}" data-exam-mode="practice">🎯 练习模式</button>
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>`
+    }
+  `;
+}
+
+function renderExamQuestionBlock(q, { hideOptions = false, itemId = "" } = {}) {
+  const userAns = ui.examAnswers[q.qid];
+  const hasAns = userAns !== undefined && userAns !== null;
+  const revealResult = ui.examSubmitted || (ui.examMode === "practice" && hasAns);
+  const isCorrect = hasAns && Number(userAns) === q.answer;
+  const optCount = q.options.length;
+
+  let optionsHtml = "";
+  if (hideOptions && !revealResult) {
+    optionsHtml = `
+      <div class="exam-blind-box">
+        <div class="exam-blind-hint">
+          <span>🎧 考场无印刷选项：请听音频直接作答（交卷后自动展开完整选项）</span>
+          <button class="btn soft" style="padding:4px 10px;font-size:12px;" data-exam-reveal-opts="${escapeHtml(itemId)}">👁 临时展开选项</button>
+        </div>
+        <div class="exam-blind-choices">
+          ${Array.from({ length: optCount || 4 }, (_, idx) => {
+            const active = hasAns && Number(userAns) === idx;
+            return `<button class="exam-blind-btn ${active ? "selected" : ""}" data-exam-opt="${escapeHtml(q.qid)}" data-opt-idx="${idx}">${idx + 1}</button>`;
+          }).join("")}
+        </div>
+      </div>
+    `;
+  } else {
+    optionsHtml = `
+      <div class="quiz-options">
+        ${q.options
+          .map((opt, idx) => {
+            let cls = "quiz-opt";
+            if (revealResult) {
+              if (idx === q.answer) cls += " correct";
+              else if (hasAns && idx === Number(userAns)) cls += " wrong";
+            } else if (hasAns && idx === Number(userAns)) {
+              cls += " selected";
+            }
+            return `
+              <button class="${cls}" data-exam-opt="${escapeHtml(q.qid)}" data-opt-idx="${idx}">
+                <span class="opt-num">${idx + 1}</span>
+                <span>${renderExamRichText(opt, true)}</span>
+              </button>`;
+          })
+          .join("")}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="exam-q-card ${revealResult ? (isCorrect ? "is-correct" : "is-wrong") : ""}" id="exam-q-${escapeHtml(q.qid)}">
+      <div class="exam-q-head">
+        <span class="exam-q-no">第 ${escapeHtml(String(q.displayNo))} 题</span>
+        ${
+          revealResult
+            ? `<span class="pill ${isCorrect ? "good" : "n1"}">${isCorrect ? "✓ 正确" : hasAns ? `✗ 选了 ${Number(userAns) + 1} · 正解 ${q.answer + 1}` : `未答 · 正解 ${q.answer + 1}`}</span>`
+            : hasAns
+              ? `<span class="pill neutral">已选 ${Number(userAns) + 1}</span>`
+              : ""
+        }
+      </div>
+      ${q.stem ? `<div class="exam-q-stem">${renderExamRichText(q.stem, true)}</div>` : ""}
+      ${optionsHtml}
+      ${
+        revealResult && q.explain
+          ? `<div class="explain-box mt-10"><strong>解析：</strong>${escapeHtml(q.explain)}</div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderExamWorkspace(pack) {
+  const flat = collectExamQuestions(pack);
+  const bySection = {
+    language: flat.filter((q) => q.section === "language"),
+    reading: flat.filter((q) => q.section === "reading"),
+    listening: flat.filter((q) => q.section === "listening")
+  };
+  const answeredIn = (sec) => bySection[sec].filter((q) => ui.examAnswers[q.qid] !== undefined).length;
+  const totalAnswered = flat.filter((q) => ui.examAnswers[q.qid] !== undefined).length;
+  const mp3Stats = countMountedAudioForPack(pack);
+
+  const scoreCardHtml =
+    ui.examSubmitted && ui.examGrade
+      ? (() => {
+          const g = ui.examGrade;
+          const parts = [
+            { key: "language", label: "言語知識", data: g.parts.language },
+            { key: "reading", label: "読解", data: g.parts.reading },
+            { key: "listening", label: "聴解", data: g.parts.listening }
+          ];
+          return `
+            <div class="card exam-score-card mt-12">
+              <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:12px;">
+                <div>
+                  <div class="row-gap" style="gap:8px;flex-wrap:wrap;">
+                    <span style="font-size:26px;font-weight:800;">${g.scaledTotal} <span class="muted" style="font-size:15px;">/ ${g.maxTotal}</span></span>
+                    <span class="pill ${g.passed ? "good" : "n1"}">${g.passed ? "✓ 达到 JLPT 合格线" : "未达合格线"}</span>
+                    <span class="muted" style="font-size:12.5px;">答对 ${g.correctTotal}/${g.totalQuestions} · 用时 ${formatExamClock(g.elapsedSec)}</span>
+                  </div>
+                  <div class="muted" style="font-size:12px;margin-top:4px;">合格标准：总分 ≥ ${g.passTotal} 且三科均 ≥ ${g.passPerPart}</div>
+                </div>
+                <div class="row-gap" style="flex-wrap:wrap;">
+                  ${
+                    g.wrongQuestions.length
+                      ? `<button class="btn primary" id="btn-exam-save-wrongs" ${ui.examWrongSaved ? "disabled" : ""}>
+                          ${ui.examWrongSaved ? `✓ 已收录 ${g.wrongQuestions.length} 道错题` : `📥 一键收录错题到错题本 (${g.wrongQuestions.length})`}
+                        </button>`
+                      : `<span class="pill good">🎉 本卷满分，无错题！</span>`
+                  }
+                  <button class="btn soft" id="btn-exam-jump-wrongs">去错题本复盘 →</button>
+                </div>
+              </div>
+              <div class="exam-score-parts mt-12">
+                ${parts
+                  .map(
+                    (p) => `
+                  <div class="exam-score-part ${p.data.scaled >= g.passPerPart ? "pass" : "fail"}">
+                    <div class="muted" style="font-size:12px;">${p.label}</div>
+                    <div style="font-size:20px;font-weight:800;margin:2px 0;">${p.data.scaled} <span class="muted" style="font-size:12px;">/ 60</span></div>
+                    <div class="muted" style="font-size:12px;">答对 ${p.data.correct}/${p.data.total} · ${p.data.scaled >= g.passPerPart ? "达标" : `需 ≥${g.passPerPart}`}</div>
+                  </div>`
+                  )
+                  .join("")}
+              </div>
+            </div>
+          `;
+        })()
+      : "";
+
+  const activeList = bySection[ui.examTab] || [];
+  const navChipsHtml = `
+    <div class="exam-q-nav">
+      ${activeList
+        .map((q) => {
+          const ans = ui.examAnswers[q.qid];
+          const hasAns = ans !== undefined && ans !== null;
+          const reveal = ui.examSubmitted || (ui.examMode === "practice" && hasAns);
+          let cls = "exam-nav-chip";
+          if (reveal) cls += hasAns && Number(ans) === q.answer ? " correct" : " wrong";
+          else if (hasAns) cls += " answered";
+          return `<button class="${cls}" data-exam-scroll="${escapeHtml(q.qid)}">${escapeHtml(q.displayNo)}</button>`;
+        })
+        .join("")}
+    </div>
+  `;
+
+  let bodyHtml = "";
+  if (ui.examTab === "language") {
+    bodyHtml = (pack.sections.language || [])
+      .map((m) => {
+        const cnKey = `lang-${m.mondai}`;
+        const showCn = !!ui.examShownCn[cnKey] || ui.examSubmitted;
+        const passageHtml = m.passage?.paragraphs?.length
+          ? `
+            <div class="exam-passage-box">
+              <div class="row-gap" style="justify-content:space-between;margin-bottom:8px;">
+                <span class="pill neutral">文章の文法</span>
+                ${
+                  m.passage.cn
+                    ? `<button class="btn soft" style="padding:4px 10px;font-size:12px;" data-exam-cn-toggle="${cnKey}">${showCn ? "隐藏译文" : "参考译文"}</button>`
+                    : ""
+                }
+              </div>
+              <div class="reading-body">${renderExamPassageParagraphs(m.passage.paragraphs, true)}</div>
+              ${showCn && m.passage.cn ? `<div class="exam-cn-box"><strong>参考译文：</strong>${escapeHtml(m.passage.cn)}</div>` : ""}
+            </div>`
+          : "";
+
+        return `
+          <section class="card exam-mondai-card">
+            <div class="exam-mondai-head">
+              <h3>${escapeHtml(m.title)}</h3>
+              <span class="pill neutral">${escapeHtml(m.category || "言語知識")} · ${(m.questions || []).length} 题</span>
+            </div>
+            ${m.instruction ? `<p class="muted exam-instruction">${renderExamRichText(m.instruction, false)}</p>` : ""}
+            ${passageHtml}
+            <div class="exam-q-list">
+              ${(m.questions || [])
+                .map((q) =>
+                  renderExamQuestionBlock({
+                    qid: q.id,
+                    displayNo: String(q.number),
+                    stem: q.stem || "",
+                    options: q.options || [],
+                    answer: Number(q.answer),
+                    explain: q.explain || ""
+                  })
+                )
+                .join("")}
+            </div>
+          </section>
+        `;
+      })
+      .join("");
+  } else if (ui.examTab === "reading") {
+    bodyHtml = (pack.sections.reading || [])
+      .map((m) => {
+        return `
+          <section class="card exam-mondai-card">
+            <div class="exam-mondai-head">
+              <h3>${escapeHtml(m.title)}</h3>
+              <span class="pill good">読解</span>
+            </div>
+            ${m.instruction ? `<p class="muted exam-instruction">${renderExamRichText(m.instruction, false)}</p>` : ""}
+            ${(m.groups || [])
+              .map((g, gi) => {
+                return `
+                  <div class="exam-reading-group">
+                    <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;margin-bottom:8px;">
+                      <div class="row-gap">
+                        <span class="pill n2">${escapeHtml(g.genre || "読解")}</span>
+                        <strong>${escapeHtml(g.title || `文章 ${gi + 1}`)}</strong>
+                      </div>
+                      <span class="muted" style="font-size:12px;">轻点或划选任意日语词可查词</span>
+                    </div>
+                    ${(g.passages || [])
+                      .map((p, pi) => {
+                        const cnKey = `read-${g.id}-${pi}`;
+                        const showCn = !!ui.examShownCn[cnKey];
+                        return `
+                          <div class="exam-passage-box">
+                            <div class="row-gap" style="justify-content:space-between;margin-bottom:8px;">
+                              ${p.label ? `<span class="pill neutral">文章 ${escapeHtml(p.label)}</span>` : `<span></span>`}
+                              ${
+                                p.cn
+                                  ? `<button class="btn soft" style="padding:4px 10px;font-size:12px;" data-exam-cn-toggle="${cnKey}">${showCn ? "隐藏参考译文" : "参考译文 cn"}</button>`
+                                  : ""
+                              }
+                            </div>
+                            <div class="reading-body">${renderExamPassageParagraphs(p.paragraphs || [], true)}</div>
+                            ${showCn && p.cn ? `<div class="exam-cn-box"><strong>参考译文：</strong>${escapeHtml(p.cn)}</div>` : ""}
+                          </div>
+                        `;
+                      })
+                      .join("")}
+                    <div class="exam-q-list mt-12">
+                      ${(g.questions || [])
+                        .map((q) =>
+                          renderExamQuestionBlock({
+                            qid: q.id,
+                            displayNo: String(q.number),
+                            stem: q.stem || "",
+                            options: q.options || [],
+                            answer: Number(q.answer),
+                            explain: q.explain || ""
+                          })
+                        )
+                        .join("")}
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")}
+          </section>
+        `;
+      })
+      .join("");
+  } else {
+    let lCursor = 0;
+    bodyHtml = (pack.sections.listening || [])
+      .map((m) => {
+        return `
+          <section class="card exam-mondai-card">
+            <div class="exam-mondai-head">
+              <h3>${escapeHtml(m.title)}</h3>
+              <span class="pill warn">聴解 · ${(m.items || []).length} 段</span>
+            </div>
+            ${m.instruction ? `<p class="muted exam-instruction">${renderExamRichText(m.instruction, false)}</p>` : ""}
+            <div class="exam-listen-items">
+              ${(m.items || [])
+                .map((item) => {
+                  const matched = matchAudioFileToItem(item, mockAudioMap);
+                  const isPlaying = ui.examPlayingItemId === item.id;
+                  const hideOpts =
+                    item.hasPrintedOptions === false &&
+                    ui.examMode === "exam" &&
+                    !ui.examSubmitted &&
+                    !ui.examRevealedHiddenOpts[item.id];
+                  const itemQuestions = (item.questions || []).map((q) => {
+                    lCursor += 1;
+                    return {
+                      qid: q.id,
+                      displayNo: `L${lCursor}`,
+                      stem: q.prompt || q.stem || "",
+                      options: q.options || [],
+                      answer: Number(q.answer),
+                      explain: q.explain || ""
+                    };
+                  });
+                  const anyAnswered = itemQuestions.some((q) => ui.examAnswers[q.qid] !== undefined);
+                  const showScriptPreview = ui.examSubmitted || (ui.examMode === "practice" && anyAnswered);
+
+                  return `
+                    <div class="exam-listen-item">
+                      <div class="exam-listen-head">
+                        <div>
+                          <div class="row-gap" style="flex-wrap:wrap;gap:6px;">
+                            <strong>${escapeHtml(item.trackTitle || `問題${m.mondai} ${item.itemNumber}番`)}</strong>
+                            <span class="pill neutral">${escapeHtml(item.category || "聴解")}</span>
+                            ${
+                              item.hasPrintedOptions === false
+                                ? `<span class="pill warn">无印刷选项</span>`
+                                : ""
+                            }
+                            ${
+                              matched
+                                ? `<span class="pill good">🎵 本地 MP3</span>`
+                                : `<span class="pill neutral">Edge-TTS · ${(item.sentences || []).length} 句</span>`
+                            }
+                          </div>
+                        </div>
+                        <div class="row-gap" style="flex-wrap:wrap;">
+                          <button class="btn ${isPlaying ? "danger" : "soft"}" data-exam-play-item="${escapeHtml(item.id)}">
+                            ${isPlaying ? "■ 停止播放" : "▶ 播放本题音频"}
+                          </button>
+                          <button class="btn primary" data-exam-studio-item="${escapeHtml(item.id)}">
+                            🎧 逐句精听
+                          </button>
+                        </div>
+                      </div>
+
+                      <div class="exam-q-list mt-10">
+                        ${itemQuestions
+                          .map((q) => renderExamQuestionBlock(q, { hideOptions: hideOpts, itemId: item.id }))
+                          .join("")}
+                      </div>
+
+                      ${
+                        showScriptPreview && (item.sentences || []).length
+                          ? `
+                            <details class="exam-script-details mt-10">
+                              <summary>查看听力逐句原文与译文（${item.sentences.length} 句）</summary>
+                              <div class="exam-script-list">
+                                ${item.sentences
+                                  .map(
+                                    (s, si) => `
+                                  <div class="exam-script-line">
+                                    <div class="muted" style="font-size:11.5px;">#${si + 1} ${escapeHtml(s.speaker || "")}${s.start !== undefined ? ` · ${Number(s.start).toFixed(1)}s` : ""}</div>
+                                    <div>${renderExamRichText(s.jp, true)}</div>
+                                    ${s.cn ? `<div class="muted" style="font-size:12.5px;">${escapeHtml(s.cn)}</div>` : ""}
+                                  </div>`
+                                  )
+                                  .join("")}
+                              </div>
+                            </details>`
+                          : ""
+                      }
+                    </div>
+                  `;
+                })
+                .join("")}
+            </div>
+          </section>
+        `;
+      })
+      .join("");
+  }
+
+  return `
+    <div class="card exam-toolbar">
+      <div class="exam-toolbar-row">
+        <div class="row-gap" style="flex-wrap:wrap;">
+          <button class="btn soft" id="btn-exam-back">← 卷列表</button>
+          <div>
+            <div class="row-gap" style="flex-wrap:wrap;gap:6px;">
+              <strong style="font-size:16px;">${escapeHtml(pack.title)}</strong>
+              <span class="pill warn">${escapeHtml(pack.tier || "模拟")}</span>
+            </div>
+            <div class="muted" style="font-size:12px;">总进度 ${totalAnswered} / ${flat.length} 题</div>
+          </div>
+        </div>
+
+        <div class="row-gap" style="flex-wrap:wrap;">
+          <div class="exam-mode-switch" role="group" aria-label="作答模式">
+            <button class="btn ${ui.examMode === "exam" ? "primary" : "soft"}" data-exam-set-mode="exam">全真模考</button>
+            <button class="btn ${ui.examMode === "practice" ? "primary" : "soft"}" data-exam-set-mode="practice">练习模式</button>
+          </div>
+
+          <div class="exam-timer-box">
+            <button class="btn soft" style="padding:5px 9px;font-size:12px;" id="btn-exam-timer-type" title="切换笔试/听解计时时长">
+              ${ui.examTimerMode === "written" ? `笔试 ${pack.timeLimits?.writtenMin || 105}m` : `听解 ${pack.timeLimits?.listeningMin || 50}m`}
+            </button>
+            <span id="exam-timer-readout" class="exam-clock ${ui.examRemainingSec <= 300 ? "warn" : ""}">${formatExamClock(ui.examRemainingSec)}</span>
+            <button class="btn soft" style="padding:5px 9px;font-size:12px;" id="btn-exam-timer-toggle">${ui.examTimerRunning ? "暂停" : "计时"}</button>
+          </div>
+
+          <label class="btn soft" style="cursor:pointer;font-size:12.5px;">
+            📎 挂载 MP3 (${mp3Stats.matched}/${mp3Stats.total})
+            <input type="file" id="input-exam-mp3-batch" accept="audio/*" multiple class="hidden" />
+          </label>
+
+          ${
+            ui.examSubmitted
+              ? `<button class="btn primary" id="btn-exam-retry">↻ 重新作答</button>`
+              : `<button class="btn-dune" id="btn-exam-submit">交卷判分</button>`
+          }
+        </div>
+      </div>
+
+      <div class="subtabs mt-12" style="margin-bottom:8px;">
+        <button class="subtab ${ui.examTab === "language" ? "active" : ""}" data-exam-tab="language">言語知識 (${answeredIn("language")}/${bySection.language.length})</button>
+        <button class="subtab ${ui.examTab === "reading" ? "active" : ""}" data-exam-tab="reading">読解 (${answeredIn("reading")}/${bySection.reading.length})</button>
+        <button class="subtab ${ui.examTab === "listening" ? "active" : ""}" data-exam-tab="listening">聴解 (${answeredIn("listening")}/${bySection.listening.length})</button>
+      </div>
+      ${navChipsHtml}
+    </div>
+
+    ${scoreCardHtml}
+
+    <div class="exam-body mt-12">
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+function renderExam() {
+  const pack = getActiveExamPack();
+  return pack ? renderExamWorkspace(pack) : renderExamLobby();
+}
+
 // ===== View 6: Notebook & Wrong Bank & Import =====
 function renderNotebook() {
   const starredItems = allVocab().filter((v) => state.starredVocab.includes(v.id));
   const wrongItems = QUIZ_DATA.filter((q) => state.wrongQuizIds.includes(q.id));
+  const mockWrongs = Array.isArray(state.mockWrongBank) ? state.mockWrongBank : [];
+  const totalWrongCount = wrongItems.length + mockWrongs.length;
 
   const tabsHtml = `
     <div class="subtabs">
       <button class="subtab ${ui.notebookTab === "vocab" ? "active" : ""}" data-nbtab="vocab">生词本 (${starredItems.length})</button>
-      <button class="subtab ${ui.notebookTab === "wrong" ? "active" : ""}" data-nbtab="wrong">错题本 (${wrongItems.length})</button>
+      <button class="subtab ${ui.notebookTab === "wrong" ? "active" : ""}" data-nbtab="wrong">错题本 (${totalWrongCount})</button>
       <button class="subtab ${ui.notebookTab === "import" ? "active" : ""}" data-nbtab="import">批量导入词库 (CSV/TSV)</button>
     </div>
   `;
@@ -2532,31 +3486,101 @@ function renderNotebook() {
   }
 
   if (ui.notebookTab === "wrong") {
+    const showMock = ui.notebookWrongFilter === "ALL" || ui.notebookWrongFilter === "mock";
+    const showBuiltin = ui.notebookWrongFilter === "ALL" || ui.notebookWrongFilter === "builtin";
+    const secLabel = { language: "言語知識", reading: "読解", listening: "聴解" };
+
     return `
       ${tabsHtml}
       <div class="card">
-        <div class="card-title">
-          <span>自动收录的错题（${wrongItems.length}）</span>
-          ${wrongItems.length ? `<button class="btn primary" id="btn-retry-wrong">立即错题重练 →</button>` : ""}
+        <div class="card-title" style="flex-wrap:wrap;gap:8px;">
+          <span>错题本（共 ${totalWrongCount} 题）</span>
+          <div class="row-gap" style="flex-wrap:wrap;">
+            <button class="btn ${ui.notebookWrongFilter === "ALL" ? "primary" : "soft"}" style="padding:5px 10px;font-size:12px;" data-nb-wfilter="ALL">全部 (${totalWrongCount})</button>
+            <button class="btn ${ui.notebookWrongFilter === "mock" ? "primary" : "soft"}" style="padding:5px 10px;font-size:12px;" data-nb-wfilter="mock">模拟卷 (${mockWrongs.length})</button>
+            <button class="btn ${ui.notebookWrongFilter === "builtin" ? "primary" : "soft"}" style="padding:5px 10px;font-size:12px;" data-nb-wfilter="builtin">专项题 (${wrongItems.length})</button>
+            ${wrongItems.length ? `<button class="btn primary" id="btn-retry-wrong">专项错题重练 →</button>` : ""}
+          </div>
         </div>
         ${
-          !wrongItems.length
-            ? `<p class="muted">目前没有错题记录。去「语法与刷题」板块挑战几道 N2/N1 专项题吧！</p>`
+          !totalWrongCount
+            ? `<p class="muted">目前没有错题记录。去「语法与刷题」或「JLPT 模拟卷」挑战后即可一键收录错题！</p>`
             : `<div style="display:flex;flex-direction:column;gap:12px;">
-                ${wrongItems
-                  .map(
-                    (q) => `
-                  <div style="padding:14px 16px;border:1px solid var(--border);border-radius:16px;background:var(--stage-bg);">
-                    <div class="row-gap" style="margin-bottom:6px;">
-                      <span class="pill ${q.level.toLowerCase()}">${q.level}</span>
-                      <span class="pill neutral">${q.category}</span>
-                    </div>
-                    <div style="font-weight:700;margin-bottom:6px;">${escapeHtml(q.stem)}</div>
-                    <div style="color:var(--good);font-size:13.5px;font-weight:600;">正确答案：${escapeHtml(q.options[q.answer])}</div>
-                    <div class="muted" style="margin-top:4px;">${escapeHtml(q.explain)}</div>
-                  </div>`
-                  )
-                  .join("")}
+                ${
+                  showMock
+                    ? mockWrongs
+                        .map((w) => {
+                          const attempt = ui.notebookMockAttempts[w.id];
+                          const hasTry = attempt !== undefined;
+                          const tryOk = hasTry && Number(attempt) === Number(w.answer);
+                          return `
+                            <div class="exam-wrong-card">
+                              <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;margin-bottom:6px;">
+                                <div class="row-gap" style="flex-wrap:wrap;gap:6px;">
+                                  <span class="pill ${w.level === "N1" ? "n1" : "n2"}">${escapeHtml(w.level || "N2")}</span>
+                                  <span class="pill warn">${escapeHtml(secLabel[w.section] || w.section || "模考")}</span>
+                                  <span class="pill neutral">${escapeHtml(w.packTitle || w.packId)} · #${escapeHtml(String(w.displayNo || w.number))}</span>
+                                </div>
+                                <div class="row-gap">
+                                  ${
+                                    w.section === "listening" && w.sentences?.length
+                                      ? `<button class="btn primary" style="padding:5px 11px;font-size:12px;" data-nb-mock-listen="${escapeHtml(w.id)}">🎧 逐句精听</button>`
+                                      : ""
+                                  }
+                                  <button class="btn soft" style="padding:5px 11px;font-size:12px;" data-nb-mock-remove="${escapeHtml(w.id)}">✓ 已掌握</button>
+                                </div>
+                              </div>
+                              ${w.trackTitle ? `<div class="muted" style="font-size:12px;margin-bottom:4px;">${escapeHtml(w.trackTitle)}</div>` : ""}
+                              ${w.stem ? `<div style="font-weight:700;margin-bottom:8px;">${renderExamRichText(w.stem, true)}</div>` : ""}
+                              <div class="quiz-options">
+                                ${(w.options || [])
+                                  .map((opt, idx) => {
+                                    let cls = "quiz-opt";
+                                    if (hasTry) {
+                                      if (idx === Number(w.answer)) cls += " correct";
+                                      else if (idx === Number(attempt)) cls += " wrong";
+                                    }
+                                    return `
+                                      <button class="${cls}" data-nb-mock-opt="${escapeHtml(w.id)}" data-opt-idx="${idx}">
+                                        <span class="opt-num">${idx + 1}</span>
+                                        <span>${renderExamRichText(opt, true)}</span>
+                                      </button>`;
+                                  })
+                                  .join("")}
+                              </div>
+                              ${
+                                hasTry
+                                  ? `<div class="explain-box mt-10">
+                                      <strong style="color:${tryOk ? "var(--good)" : "var(--n1)"};">${tryOk ? "✓ 重做正确！" : `✗ 选了 ${Number(attempt) + 1}，正确答案为选项 ${Number(w.answer) + 1}`}</strong>
+                                      ${w.explain ? `<div style="margin-top:4px;">${escapeHtml(w.explain)}</div>` : ""}
+                                    </div>`
+                                  : `<div class="muted" style="font-size:12px;margin-top:6px;">
+                                      上次作答：${w.userAnswer !== null && w.userAnswer !== undefined ? `选项 ${Number(w.userAnswer) + 1}` : "未作答"} · 直接点击上方选项即可原地重做核对
+                                    </div>`
+                              }
+                            </div>`;
+                        })
+                        .join("")
+                    : ""
+                }
+                ${
+                  showBuiltin
+                    ? wrongItems
+                        .map(
+                          (q) => `
+                        <div style="padding:14px 16px;border:1px solid var(--border);border-radius:16px;background:var(--stage-bg);">
+                          <div class="row-gap" style="margin-bottom:6px;">
+                            <span class="pill ${q.level.toLowerCase()}">${q.level}</span>
+                            <span class="pill neutral">${q.category}</span>
+                          </div>
+                          <div style="font-weight:700;margin-bottom:6px;">${escapeHtml(q.stem)}</div>
+                          <div style="color:var(--good);font-size:13.5px;font-weight:600;">正确答案：${escapeHtml(q.options[q.answer])}</div>
+                          <div class="muted" style="margin-top:4px;">${escapeHtml(q.explain)}</div>
+                        </div>`
+                        )
+                        .join("")
+                    : ""
+                }
               </div>`
         }
       </div>
@@ -2706,6 +3730,7 @@ function render() {
   else if (currentView === "grammar") root.innerHTML = renderGrammar();
   else if (currentView === "listening") root.innerHTML = renderListening();
   else if (currentView === "reading") root.innerHTML = renderReading();
+  else if (currentView === "exam") root.innerHTML = renderExam();
   else if (currentView === "notebook") root.innerHTML = renderNotebook();
 
   bindViewEvents(root);
@@ -3146,6 +4171,10 @@ function bindViewEvents(root) {
       ui.listenTrackId = b.dataset.ltrack;
       ui.listenSentenceIdx = 0;
       ui.listenDictResult = null;
+      const nextTrack = getActiveListeningTrack();
+      if (nextTrack?.isLocal && nextTrack?.mountedAudioUrl) {
+        attachLocalAudioElement(nextTrack.mountedAudioUrl, { revokePrev: false });
+      }
       render();
     });
   });
@@ -3251,21 +4280,41 @@ function bindViewEvents(root) {
   }
 
   // Local Audio + Subtitle Import
+  const backToExam = document.getElementById("btn-back-to-exam");
+  if (backToExam) {
+    backToExam.addEventListener("click", () => {
+      if (ui.examReturnPackId) {
+        ui.examPackId = ui.examReturnPackId;
+        ui.examTab = "listening";
+      }
+      switchView("exam");
+    });
+  }
+  const mockSingleMp3 = document.getElementById("input-mock-single-mp3");
+  if (mockSingleMp3) {
+    mockSingleMp3.addEventListener("change", () => {
+      const file = mockSingleMp3.files?.[0];
+      if (!file || !ui.mockTrack) return;
+      const url = URL.createObjectURL(file);
+      const baseKey = fileBasename(ui.mockTrack.audioFile || file.name).toLowerCase();
+      if (baseKey) mockAudioMap[baseKey] = { url, name: file.name };
+      if (ui.mockTrack.mockItemId) mockAudioMap[ui.mockTrack.mockItemId] = { url, name: file.name };
+      ui.mockTrack.isLocal = true;
+      ui.mockTrack.mountedAudioName = file.name;
+      ui.mockTrack.mountedAudioUrl = url;
+      attachLocalAudioElement(url, { revokePrev: false });
+      sfx("success");
+      toast(`已挂载 ${file.name}，现已按 start/end 精准切句！`);
+      render();
+    });
+  }
   const inAudio = document.getElementById("input-local-audio");
   if (inAudio) {
     inAudio.addEventListener("change", () => {
       const file = inAudio.files?.[0];
       if (!file) return;
-      if (ui.localAudioUrl) URL.revokeObjectURL(ui.localAudioUrl);
-      ui.localAudioUrl = URL.createObjectURL(file);
-      ui.localAudioEl = new Audio(ui.localAudioUrl);
-      ui.localAudioEl.addEventListener("timeupdate", () => {
-        if (!ui.localTrack || ui.listenTrackId !== ui.localTrack.id) return;
-        const cur = ui.localTrack.sentences[ui.listenSentenceIdx];
-        if (ui.listenLoop && cur && ui.localAudioEl.currentTime >= (cur.end || cur.start + 5)) {
-          ui.localAudioEl.currentTime = cur.start;
-        }
-      });
+      const fileUrl = URL.createObjectURL(file);
+      attachLocalAudioElement(fileUrl, { revokePrev: true });
       if (!ui.localTrack) {
         ui.localTrack = {
           id: "l-local",
@@ -3274,10 +4323,13 @@ function bindViewEvents(root) {
           category: "本地精听",
           summary: "已加载本地音频，请继续选择对应的 LRC/SRT 字幕文件即可按句切分。",
           isLocal: true,
+          mountedAudioUrl: fileUrl,
           sentences: [{ speaker: "整段音频", start: 0, end: 9999, jp: "（尚未导入字幕，点击直接播放整段音频）", cn: "" }]
         };
       } else {
         ui.localTrack.title = file.name;
+        ui.localTrack.isLocal = true;
+        ui.localTrack.mountedAudioUrl = fileUrl;
       }
       ui.listenTrackId = ui.localTrack.id;
       sfx("success");
@@ -3407,9 +4459,222 @@ function bindViewEvents(root) {
     });
   }
 
+  // Mock Exam view events
+  const examImportIn = document.getElementById("input-exam-import");
+  if (examImportIn) {
+    examImportIn.addEventListener("change", async () => {
+      await importExamPackFiles(examImportIn.files);
+      examImportIn.value = "";
+    });
+  }
+  const examMp3Batch = document.getElementById("input-exam-mp3-batch");
+  if (examMp3Batch) {
+    examMp3Batch.addEventListener("change", () => {
+      mountBatchExamMp3Files(examMp3Batch.files);
+      examMp3Batch.value = "";
+    });
+  }
+  root.querySelectorAll("[data-exam-open]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("open");
+      openExamPack(b.dataset.examOpen, b.dataset.examMode || "exam");
+    });
+  });
+  root.querySelectorAll("[data-exam-del]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const pid = b.dataset.examDel;
+      const pack = mockPacks.find((p) => p.id === pid);
+      if (!pack) return;
+      if (!window.confirm(`确定删除模拟卷「${pack.title}」吗？（历史成绩与已收录错题将保留）`)) return;
+      try {
+        await deleteMockPackFromDb(pid);
+      } catch {
+        // ignore
+      }
+      mockPacks = mockPacks.filter((p) => p.id !== pid);
+      if (ui.examPackId === pid) ui.examPackId = null;
+      updateBadges();
+      sfx("tap");
+      toast(`已删除模拟卷：${pack.title}`);
+      render();
+    });
+  });
+  root.querySelectorAll("[data-exam-hist-toggle]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      const pid = b.dataset.examHistToggle;
+      ui.examExpandedHistory[pid] = !ui.examExpandedHistory[pid];
+      render();
+    });
+  });
+  document.getElementById("btn-exam-back")?.addEventListener("click", () => {
+    sfx("tap");
+    stopExamPlayback();
+    ui.examTimerRunning = false;
+    syncExamTimerInterval();
+    ui.examPackId = null;
+    render();
+  });
+  root.querySelectorAll("[data-exam-set-mode]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      ui.examMode = b.dataset.examSetMode;
+      render();
+    });
+  });
+  root.querySelectorAll("[data-exam-tab]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      stopExamPlayback();
+      ui.examTab = b.dataset.examTab;
+      render();
+    });
+  });
+  document.getElementById("btn-exam-timer-type")?.addEventListener("click", () => {
+    const pack = getActiveExamPack();
+    if (!pack) return;
+    sfx("tap");
+    ui.examTimerMode = ui.examTimerMode === "written" ? "listening" : "written";
+    ui.examRemainingSec =
+      (ui.examTimerMode === "written"
+        ? pack.timeLimits?.writtenMin || 105
+        : pack.timeLimits?.listeningMin || 50) * 60;
+    render();
+  });
+  document.getElementById("btn-exam-timer-toggle")?.addEventListener("click", () => {
+    sfx("tap");
+    ui.examTimerRunning = !ui.examTimerRunning;
+    syncExamTimerInterval();
+    render();
+  });
+  document.getElementById("btn-exam-submit")?.addEventListener("click", () => {
+    submitActiveExam();
+  });
+  document.getElementById("btn-exam-retry")?.addEventListener("click", () => {
+    const pack = getActiveExamPack();
+    if (pack) openExamPack(pack.id, ui.examMode);
+  });
+  document.getElementById("btn-exam-save-wrongs")?.addEventListener("click", () => {
+    saveExamWrongsToNotebook();
+  });
+  document.getElementById("btn-exam-jump-wrongs")?.addEventListener("click", () => {
+    ui.notebookTab = "wrong";
+    ui.notebookWrongFilter = "mock";
+    switchView("notebook");
+  });
+  root.querySelectorAll("[data-exam-scroll]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const target = document.getElementById(`exam-q-${b.dataset.examScroll}`);
+      target?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  });
+  root.querySelectorAll("[data-exam-cn-toggle]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("tap");
+      const k = b.dataset.examCnToggle;
+      ui.examShownCn[k] = !ui.examShownCn[k];
+      render();
+    });
+  });
+  root.querySelectorAll("[data-exam-reveal-opts]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sfx("flip");
+      ui.examRevealedHiddenOpts[b.dataset.examRevealOpts] = true;
+      render();
+    });
+  });
+  root.querySelectorAll("[data-exam-opt]").forEach((b) => {
+    b.addEventListener("click", () => {
+      if (ui.examSubmitted) return;
+      const qid = b.dataset.examOpt;
+      const idx = Number(b.dataset.optIdx);
+      ui.examAnswers[qid] = idx;
+      if (ui.examMode === "practice") {
+        const pack = getActiveExamPack();
+        const found = pack ? collectExamQuestions(pack).find((q) => q.qid === qid) : null;
+        sfx(found && idx === found.answer ? "success" : "wrong");
+      } else {
+        sfx("tap");
+      }
+      render();
+    });
+  });
+  root.querySelectorAll("[data-exam-play-item]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const pack = getActiveExamPack();
+      if (!pack) return;
+      const itemId = b.dataset.examPlayItem;
+      for (const m of pack.sections.listening || []) {
+        const item = (m.items || []).find((it) => it.id === itemId);
+        if (item) {
+          playExamListeningItem(pack, item);
+          return;
+        }
+      }
+    });
+  });
+  root.querySelectorAll("[data-exam-studio-item]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const pack = getActiveExamPack();
+      if (!pack) return;
+      const itemId = b.dataset.examStudioItem;
+      for (const m of pack.sections.listening || []) {
+        const item = (m.items || []).find((it) => it.id === itemId);
+        if (item) {
+          openMockItemInListening(pack, item, { fromExam: true });
+          return;
+        }
+      }
+    });
+  });
+
   // Notebook events
   root.querySelectorAll("[data-nbtab]").forEach((b) => {
     b.addEventListener("click", () => { sfx("tap"); ui.notebookTab = b.dataset.nbtab; render(); });
+  });
+  root.querySelectorAll("[data-nb-wfilter]").forEach((b) => {
+    b.addEventListener("click", () => { sfx("tap"); ui.notebookWrongFilter = b.dataset.nbWfilter; render(); });
+  });
+  root.querySelectorAll("[data-nb-mock-opt]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const wid = b.dataset.nbMockOpt;
+      const idx = Number(b.dataset.optIdx);
+      ui.notebookMockAttempts[wid] = idx;
+      const w = (state.mockWrongBank || []).find((x) => x.id === wid);
+      sfx(w && idx === Number(w.answer) ? "success" : "wrong");
+      render();
+    });
+  });
+  root.querySelectorAll("[data-nb-mock-remove]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const wid = b.dataset.nbMockRemove;
+      state.mockWrongBank = (state.mockWrongBank || []).filter((x) => x.id !== wid);
+      delete ui.notebookMockAttempts[wid];
+      persistState(state);
+      updateBadges();
+      sfx("success");
+      toast("已移出错题本");
+      render();
+    });
+  });
+  root.querySelectorAll("[data-nb-mock-listen]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const wid = b.dataset.nbMockListen;
+      const w = (state.mockWrongBank || []).find((x) => x.id === wid);
+      if (!w || !w.sentences?.length) return;
+      openMockItemInListening(
+        { id: w.packId, level: w.level },
+        {
+          id: w.itemId || w.qid,
+          trackTitle: w.trackTitle || `${w.mondaiTitle} #${w.displayNo}`,
+          category: w.category || "聴解",
+          audioFile: w.audioFile || "",
+          sentences: w.sentences,
+          questions: [{ prompt: w.stem }]
+        },
+        { fromExam: false }
+      );
+    });
   });
   root.querySelectorAll("[data-unstar]").forEach((b) => {
     b.addEventListener("click", () => { toggleStarVocab(b.dataset.unstar); render(); });
@@ -3453,6 +4718,11 @@ function bindViewEvents(root) {
 
 function switchView(view) {
   sfx("tap");
+  stopExamPlayback();
+  if (view !== "exam" && ui.examTimerRunning) {
+    ui.examTimerRunning = false;
+    syncExamTimerInterval();
+  }
   audioEngine.stop();
   currentView = view;
   debugCtrl?.log("VIEW", `switch -> ${view}`);
@@ -3535,6 +4805,10 @@ function initLiquidCreate() {
         switchView("notebook");
       } else if (act === "import-audio") {
         switchView("listening");
+      } else if (act === "import-exam") {
+        ui.examPackId = null;
+        switchView("exam");
+        setTimeout(() => document.getElementById("input-exam-import")?.click(), 60);
       }
     });
   });
@@ -3547,6 +4821,11 @@ async function init() {
   applyThemeAndFurigana();
   updateBadges();
   loadExtendedVocabCatalog();
+  loadMockPacksFromDb().then((packs) => {
+    mockPacks = sortExamPacks(packs || []);
+    updateBadges();
+    if (currentView === "exam") render();
+  });
 
   audioEngine.onFallback = () => toast("云端/Edge-TTS 暂不可达，已切换为设备日语声线");
   audioEngine.onError = (msg) => toast(msg);

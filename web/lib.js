@@ -581,7 +581,9 @@ export function defaultState() {
     customVocab: [],
     dailyLog: {},
     listenCompleted: {},
-    readingCompleted: {}
+    readingCompleted: {},
+    mockExamHistory: {},
+    mockWrongBank: []
   };
 }
 
@@ -659,6 +661,35 @@ function mergeChallengeHistory(localMap = {}, remoteMap = {}) {
   return out;
 }
 
+function mergeMockExamHistory(localMap = {}, remoteMap = {}) {
+  const out = {};
+  const packIds = new Set([...Object.keys(localMap || {}), ...Object.keys(remoteMap || {})]);
+  for (const pid of packIds) {
+    const byStamp = new Map();
+    for (const item of [...(remoteMap?.[pid] || []), ...(localMap?.[pid] || [])]) {
+      if (!item || !item.submittedAt) continue;
+      byStamp.set(String(item.submittedAt), item);
+    }
+    const sorted = Array.from(byStamp.values())
+      .sort((a, b) => Number(b.submittedAt || 0) - Number(a.submittedAt || 0))
+      .slice(0, 20);
+    if (sorted.length) out[pid] = sorted;
+  }
+  return out;
+}
+
+function mergeMockWrongBank(localList = [], remoteList = []) {
+  const map = new Map();
+  for (const item of [...(remoteList || []), ...(localList || [])]) {
+    if (!item || !item.id) continue;
+    const prev = map.get(item.id);
+    if (!prev || Number(item.addedAt || 0) >= Number(prev.addedAt || 0)) {
+      map.set(item.id, item);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => Number(b.addedAt || 0) - Number(a.addedAt || 0));
+}
+
 export function mergeLearningStates(localRaw, remoteRaw) {
   const base = defaultState();
   const local = { ...base, ...(localRaw || {}) };
@@ -689,7 +720,9 @@ export function mergeLearningStates(localRaw, remoteRaw) {
     notes: { ...(older.notes || {}), ...(newer.notes || {}) },
     quizHistory: { ...(older.quizHistory || {}), ...(newer.quizHistory || {}) },
     listenCompleted: { ...(older.listenCompleted || {}), ...(newer.listenCompleted || {}) },
-    readingCompleted: { ...(older.readingCompleted || {}), ...(newer.readingCompleted || {}) }
+    readingCompleted: { ...(older.readingCompleted || {}), ...(newer.readingCompleted || {}) },
+    mockExamHistory: mergeMockExamHistory(local.mockExamHistory, remote.mockExamHistory),
+    mockWrongBank: mergeMockWrongBank(local.mockWrongBank, remote.mockWrongBank)
   };
 }
 

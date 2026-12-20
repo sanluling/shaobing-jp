@@ -56,7 +56,7 @@ class TestShaobingBackend(unittest.TestCase):
 
         with urlopen(f"{self.base}/") as resp:
             html = resp.read().decode("utf-8")
-        self.assertIn("烧饼日语", html)
+        self.assertIn("新宁日语", html)
 
     def test_furigana_api(self) -> None:
         req = Request(
