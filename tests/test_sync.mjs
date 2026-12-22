@@ -15,6 +15,9 @@ import {
   isThreeConsecutiveCorrect,
   computeNextSrs,
   resolveStudyFontScale,
+  VALID_THEMES,
+  THEME_META_COLORS,
+  normalizeTheme,
   defaultState
 } from "../web/lib.js";
 import worker from "../worker/index.js";
@@ -57,7 +60,7 @@ const remote = {
 };
 
 const merged = mergeLearningStates(local, remote);
-assert.equal(merged.theme, "dark", "newer remote setting wins");
+assert.equal(merged.theme, "midnight", "newer remote legacy dark migrates to midnight");
 assert.equal(merged.srsVocab.w1.reps, 2, "newer remote SRS wins");
 assert.equal(merged.srsVocab.w2.reps, 3, "newer local SRS preserved");
 assert.equal(merged.srsVocab.w3.reps, 1, "remote-only SRS kept");
@@ -266,6 +269,46 @@ assert.equal(lapse.lapses, 1);
 
 // 9. Study card appearance settings (font scale clamp + cloud merge)
 const defStyle = defaultState();
+assert.equal(defStyle.theme, "default", "default theme is default");
+assert.deepEqual(VALID_THEMES, ["default", "washi", "matcha", "sakura", "midnight"]);
+assert.equal(normalizeTheme("light"), "default", "legacy light maps to default");
+assert.equal(normalizeTheme("dark"), "midnight", "legacy dark maps to midnight");
+assert.equal(normalizeTheme("unknown-theme"), "default", "invalid theme falls back to default");
+for (const t of VALID_THEMES) {
+  assert.equal(normalizeTheme(t), t);
+  assert.match(THEME_META_COLORS[t], /^#[0-9a-fA-F]{6}$/);
+}
+const mergedThemeWashi = mergeLearningStates(
+  { _updatedAt: 1000, theme: "sakura" },
+  { _updatedAt: 2000, theme: "washi" }
+);
+assert.equal(mergedThemeWashi.theme, "washi", "newer valid remote theme preserved");
+const mergedThemeInvalid = mergeLearningStates(
+  { _updatedAt: 1000, theme: "matcha" },
+  { _updatedAt: 2000, theme: "neon-invalid" }
+);
+assert.equal(mergedThemeInvalid.theme, "default", "invalid remote theme normalizes to default");
+assert.equal(
+  mergedThemeInvalid._updatedAt,
+  2000,
+  "mergeLearningStates preserves max source timestamp without fabricating Date.now()"
+);
+
+// Theme timestamp wins independently of unrelated study updates on another device
+const mergedThemeProtected = mergeLearningStates(
+  { _updatedAt: 5000, theme: "default", themeUpdatedAt: 1000 },
+  { _updatedAt: 3000, theme: "sakura", themeUpdatedAt: 2500 }
+);
+assert.equal(mergedThemeProtected.theme, "sakura", "newer remote themeUpdatedAt survives newer local study activity");
+assert.equal(mergedThemeProtected.themeUpdatedAt, 2500);
+assert.equal(mergedThemeProtected._updatedAt, 5000);
+
+const mergedThemeLocalNewer = mergeLearningStates(
+  { _updatedAt: 3000, theme: "matcha", themeUpdatedAt: 4000 },
+  { _updatedAt: 6000, theme: "washi", themeUpdatedAt: 2000 }
+);
+assert.equal(mergedThemeLocalNewer.theme, "matcha", "newer local themeUpdatedAt beats older remote theme");
+assert.equal(mergedThemeLocalNewer.themeUpdatedAt, 4000);
 assert.equal(defStyle.studyFontScale, 100, "default study font scale is 100%");
 assert.equal(defStyle.studyBold, false, "bold toggle defaults to off");
 assert.equal(resolveStudyFontScale(undefined), 100);

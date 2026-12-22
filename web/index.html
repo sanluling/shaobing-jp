@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ja" data-theme="light">
+<html lang="ja" data-theme="default">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -11,6 +11,34 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="新宁日语" />
   <meta name="theme-color" content="#f4f4f5" />
+  <script>
+    (function () {
+      var valid = ["default", "washi", "matcha", "sakura", "midnight"];
+      var colors = {
+        default: "#f4f4f5",
+        washi: "#F7F3EA",
+        matcha: "#F1F5F0",
+        sakura: "#FDF6F7",
+        midnight: "#111827"
+      };
+      var norm = function (v) {
+        if (v === "light") return "default";
+        if (v === "dark") return "midnight";
+        return valid.indexOf(v) !== -1 ? v : "";
+      };
+      try {
+        var saved = norm(localStorage.getItem("shaobing_theme"));
+        if (!saved) {
+          var rawState = localStorage.getItem("shaobing_jp_state_v1");
+          if (rawState) saved = norm(JSON.parse(rawState).theme);
+        }
+        var theme = saved || "default";
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta && colors[theme]) meta.setAttribute("content", colors[theme]);
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -67,7 +95,7 @@
           </svg>
         </button>
 
-        <button class="circle-icon-btn" id="btn-theme" title="切换极简浅色 / 护眼深色主题" aria-label="切换主题">
+        <button class="circle-icon-btn" id="btn-theme" title="外观配色与全局设置" aria-label="外观配色与全局设置">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
           </svg>
@@ -434,10 +462,59 @@
           <span class="muted" id="ms-voice-status">纯正日语 →</span>
         </button>
 
-        <button class="settings-row-btn" id="btn-ms-theme" type="button">
-          <span><strong>🌙 外观主题</strong></span>
-          <span class="muted" id="ms-theme-status">浅色模式</span>
-        </button>
+        <div class="settings-block" id="theme-picker-block">
+          <div class="theme-picker-head">
+            <span class="mini-label" style="margin:0;">外观配色</span>
+            <span class="theme-picker-current" id="ms-theme-status">默认极简</span>
+          </div>
+          <div class="theme-grid" role="radiogroup" aria-label="选择外观配色">
+            <button class="theme-card active" type="button" data-theme-pick="default" role="radio" aria-checked="true">
+              <span class="theme-card-dots" aria-hidden="true">
+                <span class="theme-dot" style="background:#f4f4f5;"></span>
+                <span class="theme-dot" style="background:#2f4fd0;"></span>
+              </span>
+              <span class="theme-card-name">默认</span>
+            </button>
+            <button class="theme-card" type="button" data-theme-pick="washi" role="radio" aria-checked="false">
+              <span class="theme-card-dots" aria-hidden="true">
+                <span class="theme-dot" style="background:#F7F3EA;"></span>
+                <span class="theme-dot" style="background:#2F5D8C;"></span>
+              </span>
+              <span class="theme-card-name">和纸</span>
+            </button>
+            <button class="theme-card" type="button" data-theme-pick="matcha" role="radio" aria-checked="false">
+              <span class="theme-card-dots" aria-hidden="true">
+                <span class="theme-dot" style="background:#F1F5F0;"></span>
+                <span class="theme-dot" style="background:#3D7A53;"></span>
+              </span>
+              <span class="theme-card-name">抹茶</span>
+            </button>
+            <button class="theme-card" type="button" data-theme-pick="sakura" role="radio" aria-checked="false">
+              <span class="theme-card-dots" aria-hidden="true">
+                <span class="theme-dot" style="background:#FDF6F7;"></span>
+                <span class="theme-dot" style="background:#C45C7A;"></span>
+              </span>
+              <span class="theme-card-name">樱花</span>
+            </button>
+            <button class="theme-card" type="button" data-theme-pick="midnight" role="radio" aria-checked="false">
+              <span class="theme-card-dots" aria-hidden="true">
+                <span class="theme-dot" style="background:#111827;"></span>
+                <span class="theme-dot" style="background:#60A5FA;"></span>
+              </span>
+              <span class="theme-card-name">深夜</span>
+            </button>
+          </div>
+          <label class="theme-sync-row" for="toggle-theme-sync">
+            <span class="theme-sync-copy">
+              <strong>配色跟随云端同步</strong>
+              <small>关闭后仅在本设备生效，可与手机 / 电脑区分配色</small>
+            </span>
+            <span class="theme-sync-switch">
+              <input type="checkbox" id="toggle-theme-sync" checked />
+              <span class="theme-sync-track" aria-hidden="true"></span>
+            </span>
+          </label>
+        </div>
 
         <label class="settings-row-btn" for="toggle-debug-mode">
           <span><strong>🛠 调试者模式</strong> · 点选定位 / 样式试调 / 诊断</span>

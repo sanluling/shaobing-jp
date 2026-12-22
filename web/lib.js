@@ -540,13 +540,29 @@ export function setSyncListener(fn) {
   _syncListener = typeof fn === "function" ? fn : null;
 }
 
-function emitSyncStatus(status, detail = "") {
-  if (_syncListener) _syncListener({ status, detail });
+function emitSyncStatus(status, detail = "", syncedState = null) {
+  if (_syncListener) _syncListener({ status, detail, syncedState });
 }
 
 export const STUDY_FONT_SCALE_MIN = 80;
 export const STUDY_FONT_SCALE_MAX = 150;
 export const STUDY_FONT_SCALE_DEFAULT = 100;
+
+export const VALID_THEMES = ["default", "washi", "matcha", "sakura", "midnight"];
+export const THEME_META_COLORS = {
+  default: "#f4f4f5",
+  washi: "#F7F3EA",
+  matcha: "#F1F5F0",
+  sakura: "#FDF6F7",
+  midnight: "#111827"
+};
+
+export function normalizeTheme(raw) {
+  const val = String(raw || "").trim();
+  if (val === "light") return "default";
+  if (val === "dark") return "midnight";
+  return VALID_THEMES.includes(val) ? val : "default";
+}
 
 export function resolveStudyFontScale(raw) {
   const n = Number(raw);
@@ -557,7 +573,8 @@ export function resolveStudyFontScale(raw) {
 export function defaultState() {
   return {
     _updatedAt: 0,
-    theme: "light",
+    theme: "default",
+    themeUpdatedAt: 0,
     levelFilter: "ALL",
     voice: "ja-JP-NanamiNeural",
     ttsConfig: { ...DEFAULT_TTS_CONFIG },
@@ -698,12 +715,31 @@ export function mergeLearningStates(localRaw, remoteRaw) {
   const rAt = Number(remote._updatedAt || 0);
   const newer = rAt > lAt ? remote : local;
   const older = rAt > lAt ? local : remote;
+  const lThemeAt = Number(local.themeUpdatedAt || 0);
+  const rThemeAt = Number(remote.themeUpdatedAt || 0);
+  let resolvedTheme;
+  let resolvedThemeAt;
+  if (lThemeAt || rThemeAt) {
+    if (rThemeAt > lThemeAt) {
+      resolvedTheme = normalizeTheme(remote.theme);
+      resolvedThemeAt = rThemeAt;
+    } else {
+      resolvedTheme = normalizeTheme(local.theme);
+      resolvedThemeAt = lThemeAt;
+    }
+  } else {
+    resolvedTheme = normalizeTheme(newer.theme ?? older.theme);
+    resolvedThemeAt = 0;
+  }
 
   return {
     ...base,
     ...older,
     ...newer,
-    _updatedAt: Math.max(lAt, rAt, Date.now()),
+    // Keep true max modification time so local+backend startup merge never fabricates Date.now() and clobbers cloud state
+    _updatedAt: Math.max(lAt, rAt),
+    theme: resolvedTheme,
+    themeUpdatedAt: resolvedThemeAt,
     keybinds: resolveKeybinds(newer.keybinds || older.keybinds),
     ttsConfig: resolveTtsConfig({ ...(older.ttsConfig || {}), ...(newer.ttsConfig || {}) }),
     studyFontScale: resolveStudyFontScale(newer.studyFontScale ?? older.studyFontScale),
@@ -802,6 +838,7 @@ export async function syncWithCloud(localState, cfgInput = null, mode = "merge")
       if (getBody.exists && getBody.state) {
         if (mode === "pull") {
           finalState = { ...defaultState(), ...getBody.state };
+          finalState.theme = normalizeTheme(finalState.theme);
           finalState.keybinds = resolveKeybinds(finalState.keybinds);
           finalState.ttsConfig = resolveTtsConfig(finalState.ttsConfig);
         } else {
@@ -834,7 +871,7 @@ export async function syncWithCloud(localState, cfgInput = null, mode = "merge")
 
     saveSyncConfig({ ...cfg, lastSyncAt: updatedAt });
     persistState(finalState, { skipCloud: true });
-    emitSyncStatus("synced", "已云同步");
+    emitSyncStatus("synced", "已云同步", mode === "push" ? null : finalState);
     return { ok: true, state: finalState, updatedAt };
   } catch (err) {
     emitSyncStatus("error", "离线暂存");
@@ -986,6 +1023,7 @@ export async function loadPersistedState() {
       const remote = await res.json();
       if (remote && Object.keys(remote).length > 0) {
         const merged = mergeLearningStates(local, remote);
+        merged.theme = normalizeTheme(merged.theme);
         merged.keybinds = resolveKeybinds(merged.keybinds);
         return merged;
       }
@@ -994,6 +1032,7 @@ export async function loadPersistedState() {
     // Offline or cloud static mode
   }
   const merged = { ...defaultState(), ...local };
+  merged.theme = normalizeTheme(merged.theme);
   merged.keybinds = resolveKeybinds(merged.keybinds);
   merged.ttsConfig = resolveTtsConfig(merged.ttsConfig);
   return merged;
@@ -1024,13 +1063,15 @@ export function persistState(state, { skipCloud = false } = {}) {
       }).catch(() => {});
     }, 400);
   }
-  if (!skipCloud) {
+  if (skipCloud) {
+    clearTimeout(_cloudSaveTimer);
+  } else {
     const cfg = loadSyncConfig();
     if (cfg.key && cfg.key.length >= 4 && resolveSyncUrl(cfg)) {
       emitSyncStatus("pending", "待同步…");
       clearTimeout(_cloudSaveTimer);
       _cloudSaveTimer = setTimeout(() => {
-        syncWithCloud(state, cfg, "push").catch(() => {});
+        syncWithCloud(state, cfg, "merge").catch(() => {});
       }, 1800);
     }
   }

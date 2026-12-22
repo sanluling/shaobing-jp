@@ -30,6 +30,9 @@ import {
   resolveStudyFontScale,
   STUDY_FONT_SCALE_MIN,
   STUDY_FONT_SCALE_MAX,
+  VALID_THEMES,
+  THEME_META_COLORS,
+  normalizeTheme,
   loadPersistedState,
   persistState,
   setBackendMode,
@@ -390,8 +393,7 @@ function openMobileSettingsModal() {
   sfx("open");
   const furiMob = document.getElementById("toggle-furigana-mobile");
   if (furiMob) furiMob.checked = state.showFurigana;
-  const themeLbl = document.getElementById("ms-theme-status");
-  if (themeLbl) themeLbl.textContent = state.theme === "dark" ? "护眼深色 · 点此切浅色" : "极简浅色 · 点此切深色";
+  renderThemePickerActiveState(getActiveTheme());
   const voiceLbl = document.getElementById("ms-voice-status");
   if (voiceLbl) {
     const cfg = getTtsConfig();
@@ -618,8 +620,104 @@ function updateBadges() {
   if (bn) bn.textContent = nbCount ? String(nbCount) : "";
 }
 
+const LS_THEME_KEY = "shaobing_theme";
+const LS_THEME_SYNC_KEY = "shaobing_theme_sync"; // "1" 开启（默认） | "0" 本机独立
+const THEME_LABELS = {
+  default: "默认极简",
+  washi: "和纸米白",
+  matcha: "抹茶竹青",
+  sakura: "樱花雾粉",
+  midnight: "深夜墨蓝"
+};
+
+function isThemeSyncEnabled() {
+  try {
+    return localStorage.getItem(LS_THEME_SYNC_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function getLocalTheme() {
+  try {
+    return normalizeTheme(localStorage.getItem(LS_THEME_KEY) || state?.theme);
+  } catch {
+    return normalizeTheme(state?.theme);
+  }
+}
+
+function getActiveTheme() {
+  if (!isThemeSyncEnabled()) return getLocalTheme();
+  return normalizeTheme(state?.theme || getLocalTheme());
+}
+
+function updateMetaThemeColor(themeId) {
+  const safeTheme = normalizeTheme(themeId);
+  const color = THEME_META_COLORS[safeTheme] || THEME_META_COLORS.default;
+  let meta = document.querySelector('meta[name="theme-color"]');
+  if (!meta) {
+    meta = document.createElement("meta");
+    meta.setAttribute("name", "theme-color");
+    document.head.appendChild(meta);
+  }
+  meta.setAttribute("content", color);
+}
+
+function renderThemePickerActiveState(themeId) {
+  const safeTheme = normalizeTheme(themeId);
+  document.querySelectorAll("[data-theme-pick]").forEach((btn) => {
+    const active = btn.dataset.themePick === safeTheme;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+  });
+  const themeLbl = document.getElementById("ms-theme-status");
+  if (themeLbl) themeLbl.textContent = THEME_LABELS[safeTheme] || THEME_LABELS.default;
+  const syncToggle = document.getElementById("toggle-theme-sync");
+  if (syncToggle) syncToggle.checked = isThemeSyncEnabled();
+}
+
+function applyTheme(themeId) {
+  const safeTheme = VALID_THEMES.includes(themeId) ? themeId : normalizeTheme(themeId);
+  document.documentElement.dataset.theme = safeTheme;
+  try {
+    localStorage.setItem(LS_THEME_KEY, safeTheme);
+  } catch {
+    // ignore storage errors
+  }
+  updateMetaThemeColor(safeTheme);
+  renderThemePickerActiveState(safeTheme);
+}
+
+function onSelectTheme(themeId) {
+  const safeTheme = normalizeTheme(themeId);
+  applyTheme(safeTheme);
+  if (isThemeSyncEnabled()) {
+    state.theme = safeTheme;
+    state.themeUpdatedAt = Date.now();
+    persistState(state);
+  }
+  if (currentView === "dashboard") render();
+}
+
+function onToggleThemeSync(enabled) {
+  try {
+    localStorage.setItem(LS_THEME_SYNC_KEY, enabled ? "1" : "0");
+  } catch {
+    // ignore storage errors
+  }
+  if (enabled) {
+    state.theme = getLocalTheme();
+    state.themeUpdatedAt = Date.now();
+    persistState(state);
+    toast("已开启配色云端同步");
+  } else {
+    toast("已切换为本机独立配色");
+  }
+  renderThemePickerActiveState(getActiveTheme());
+}
+
 function applyThemeAndFurigana() {
-  document.documentElement.setAttribute("data-theme", state.theme || "light");
+  applyTheme(getActiveTheme());
   document.body.classList.toggle("hide-furigana", !state.showFurigana);
   const furiEl = document.getElementById("toggle-furigana");
   if (furiEl) furiEl.checked = !!state.showFurigana;
@@ -5337,7 +5435,16 @@ async function init() {
   if (typeof window !== "undefined" && "speechSynthesis" in window) {
     window.speechSynthesis.addEventListener?.("voiceschanged", populateSystemJapaneseVoices);
   }
-  setSyncListener(({ status, detail }) => updateCloudSyncBadge(status, detail));
+  setSyncListener(({ status, detail, syncedState }) => {
+    if (syncedState && syncedState !== state) {
+      const prevTheme = getActiveTheme();
+      state = syncedState;
+      applyThemeAndFurigana();
+      updateBadges();
+      if (getActiveTheme() !== prevTheme && currentView === "dashboard") render();
+    }
+    updateCloudSyncBadge(status, detail);
+  });
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
@@ -5384,6 +5491,14 @@ async function init() {
     if (document.visibilityState === "visible" && Date.now() - lastAutoSyncAt > 20000) {
       const cfg = loadSyncConfig();
       if (cfg.key && resolveSyncUrl(cfg)) runCloudSync("merge", { silent: true });
+    }
+  });
+  window.addEventListener("storage", (e) => {
+    if (e.key === LS_THEME_KEY || e.key === LS_THEME_SYNC_KEY) {
+      const nextTheme = getLocalTheme();
+      if (isThemeSyncEnabled() && state) state.theme = nextTheme;
+      applyTheme(getActiveTheme());
+      if (currentView === "dashboard") render();
     }
   });
 
@@ -5479,13 +5594,15 @@ async function init() {
     closeMobileSettingsModal();
     openVoiceModal();
   });
-  document.getElementById("btn-ms-theme")?.addEventListener("click", () => {
+  document.querySelectorAll("[data-theme-pick]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      sfx("tap");
+      onSelectTheme(btn.dataset.themePick);
+    });
+  });
+  document.getElementById("toggle-theme-sync")?.addEventListener("change", (e) => {
     sfx("tap");
-    state.theme = state.theme === "dark" ? "light" : "dark";
-    persistState(state);
-    applyThemeAndFurigana();
-    openMobileSettingsModal();
-    if (currentView === "dashboard") render();
+    onToggleThemeSync(e.target.checked);
   });
 
   // Voice Settings Modal & Furigana & Theme
@@ -5549,11 +5666,7 @@ async function init() {
   });
 
   document.getElementById("btn-theme").addEventListener("click", () => {
-    sfx("tap");
-    state.theme = state.theme === "dark" ? "light" : "dark";
-    persistState(state);
-    applyThemeAndFurigana();
-    if (currentView === "dashboard") render();
+    openMobileSettingsModal();
   });
 
   // Global search
