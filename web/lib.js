@@ -526,6 +526,145 @@ export function classifyCardSwipe(dx, dy, threshold = 45) {
 }
 
 // ===== Local + Backend + Cloud Multi-Device Persistence =====
+export const APP_SW_VERSION = "shaobing-jp-static-v20";
+export const VOCAB_MIX_LEVELS = ["N3", "N2", "N1"];
+export const DEFAULT_VOCAB_LEVEL_MIX = { N3: 1, N2: 1, N1: 1 };
+export const VOCAB_MIX_PRESETS = [
+  { id: "balanced", label: "均衡", mix: { N3: 1, N2: 1, N1: 1 } },
+  { id: "focus-n2", label: "主攻 N2", mix: { N3: 2, N2: 6, N1: 2 } },
+  { id: "focus-n1", label: "主攻 N1", mix: { N3: 1, N2: 3, N1: 6 } }
+];
+
+export function normalizeVocabLevelMix(raw) {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_VOCAB_LEVEL_MIX };
+  const out = {};
+  let sum = 0;
+  for (const lv of VOCAB_MIX_LEVELS) {
+    const n = Number(raw[lv]);
+    const val = Number.isFinite(n) ? Math.max(0, Math.min(10, Math.round(n))) : 0;
+    out[lv] = val;
+    sum += val;
+  }
+  return sum > 0 ? out : { ...DEFAULT_VOCAB_LEVEL_MIX };
+}
+
+export function getVocabMixPercentages(mix) {
+  const norm = normalizeVocabLevelMix(mix);
+  const sum = norm.N3 + norm.N2 + norm.N1;
+  const pct = { N3: 0, N2: 0, N1: 0 };
+  const active = [];
+  let floorSum = 0;
+  for (const lv of VOCAB_MIX_LEVELS) {
+    if (norm[lv] <= 0) continue;
+    const exact = (norm[lv] * 100) / sum;
+    const base = Math.floor(exact);
+    pct[lv] = base;
+    floorSum += base;
+    active.push({ lv, rem: exact - base, weight: norm[lv] });
+  }
+  let left = 100 - floorSum;
+  active.sort((a, b) => b.rem - a.rem || b.weight - a.weight || VOCAB_MIX_LEVELS.indexOf(a.lv) - VOCAB_MIX_LEVELS.indexOf(b.lv));
+  for (let i = 0; i < left && i < active.length; i++) {
+    pct[active[i].lv] += 1;
+  }
+  return pct;
+}
+
+export function interleaveVocabByMix(items, mix, limit = Infinity) {
+  if (!Array.isArray(items) || !items.length) return [];
+  const cap = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : Infinity;
+  if (cap === 0) return [];
+
+  const norm = normalizeVocabLevelMix(mix);
+  const grouped = { N3: [], N2: [], N1: [], OTHER: [] };
+  for (const item of items) {
+    const lv = item?.level;
+    if (lv === "N3" || lv === "N2" || lv === "N1") {
+      if (norm[lv] > 0) grouped[lv].push(item);
+    } else {
+      grouped.OTHER.push(item);
+    }
+  }
+
+  const buckets = [];
+  for (const lv of VOCAB_MIX_LEVELS) {
+    if (norm[lv] > 0 && grouped[lv].length > 0) {
+      buckets.push({ key: lv, weight: norm[lv], items: grouped[lv], quota: 0 });
+    }
+  }
+  if (grouped.OTHER.length > 0) {
+    // Keep non-N3/N2/N1 fallback items (e.g., CSV N4/N5) eligible without dropping them
+    buckets.push({ key: "OTHER", weight: 1, items: grouped.OTHER, quota: 0 });
+  }
+  if (!buckets.length) return [];
+
+  const totalAvail = buckets.reduce((acc, b) => acc + b.items.length, 0);
+  if (cap >= totalAvail) {
+    for (const b of buckets) b.quota = b.items.length;
+  } else {
+    let remaining = cap;
+    while (remaining > 0) {
+      const eligible = buckets.filter((b) => b.quota < b.items.length);
+      if (!eligible.length) break;
+      const sumW = eligible.reduce((acc, b) => acc + b.weight, 0);
+      const exacts = eligible.map((b, idx) => {
+        const exact = (remaining * b.weight) / sumW;
+        const base = Math.floor(exact);
+        return { b, idx, base, rem: exact - base };
+      });
+      let assigned = 0;
+      for (const e of exacts) {
+        const room = e.b.items.length - e.b.quota;
+        const add = Math.min(room, e.base);
+        e.b.quota += add;
+        assigned += add;
+      }
+      let leftover = remaining - assigned;
+      if (leftover > 0) {
+        exacts.sort((a, b) => b.rem - a.rem || b.b.weight - a.b.weight || a.idx - b.idx);
+        for (const e of exacts) {
+          if (leftover <= 0) break;
+          if (e.b.quota < e.b.items.length) {
+            e.b.quota += 1;
+            assigned += 1;
+            leftover -= 1;
+          }
+        }
+      }
+      if (assigned === 0) break;
+      remaining -= assigned;
+    }
+  }
+
+  // Smooth Weighted Round-Robin (deterministic, avoids clumping)
+  const active = buckets
+    .filter((b) => b.quota > 0)
+    .map((b) => ({
+      key: b.key,
+      weight: b.weight,
+      slice: b.items.slice(0, b.quota),
+      cursor: 0,
+      currentWeight: 0
+    }));
+  const out = [];
+  while (true) {
+    let totalW = 0;
+    let best = null;
+    for (const b of active) {
+      if (b.cursor >= b.slice.length) continue;
+      totalW += b.weight;
+      b.currentWeight += b.weight;
+      if (!best || b.currentWeight > best.currentWeight || (b.currentWeight === best.currentWeight && b.weight > best.weight)) {
+        best = b;
+      }
+    }
+    if (!best) break;
+    out.push(best.slice[best.cursor++]);
+    best.currentWeight -= totalW;
+  }
+  return out;
+}
+
 const LS_KEY = "shaobing_jp_state_v1";
 const SYNC_CFG_KEY = "shaobing_jp_sync_cfg_v1";
 
@@ -686,6 +825,7 @@ export function defaultState() {
     theme: "default",
     themeUpdatedAt: 0,
     levelFilter: "ALL",
+    vocabLevelMix: { ...DEFAULT_VOCAB_LEVEL_MIX },
     voice: "ja-JP-NanamiNeural",
     ttsConfig: { ...DEFAULT_TTS_CONFIG },
     showFurigana: true,
@@ -825,6 +965,8 @@ export function mergeLearningStates(localRaw, remoteRaw) {
   const rAt = Number(remote._updatedAt || 0);
   const newer = rAt > lAt ? remote : local;
   const older = rAt > lAt ? local : remote;
+  const newerRaw = rAt > lAt ? remoteRaw : localRaw;
+  const olderRaw = rAt > lAt ? localRaw : remoteRaw;
   const lThemeAt = Number(local.themeUpdatedAt || 0);
   const rThemeAt = Number(remote.themeUpdatedAt || 0);
   let resolvedTheme;
@@ -850,6 +992,7 @@ export function mergeLearningStates(localRaw, remoteRaw) {
     _updatedAt: Math.max(lAt, rAt),
     theme: resolvedTheme,
     themeUpdatedAt: resolvedThemeAt,
+    vocabLevelMix: normalizeVocabLevelMix(newerRaw?.vocabLevelMix ?? olderRaw?.vocabLevelMix),
     keybinds: resolveKeybinds(newer.keybinds || older.keybinds),
     ttsConfig: resolveTtsConfig({ ...(older.ttsConfig || {}), ...(newer.ttsConfig || {}) }),
     studyFontScale: resolveStudyFontScale(newer.studyFontScale ?? older.studyFontScale),
@@ -949,6 +1092,7 @@ export async function syncWithCloud(localState, cfgInput = null, mode = "merge")
         if (mode === "pull") {
           finalState = { ...defaultState(), ...getBody.state };
           finalState.theme = normalizeTheme(finalState.theme);
+          finalState.vocabLevelMix = normalizeVocabLevelMix(finalState.vocabLevelMix);
           finalState.keybinds = resolveKeybinds(finalState.keybinds);
           finalState.ttsConfig = resolveTtsConfig(finalState.ttsConfig);
         } else {
@@ -990,26 +1134,32 @@ export async function syncWithCloud(localState, cfgInput = null, mode = "merge")
 }
 
 // Compute today's SRS study queue respecting daily new-card quota (excluding remembered words when supplied)
-export function buildDailySrsQueue(pool, srsMap, seenTodayIds, dailyNewLimit, now = Date.now(), excludeIds = null) {
+export function buildDailySrsQueue(pool, srsMap, seenTodayIds, dailyNewLimit, now = Date.now(), excludeIds = null, levelMix = null) {
   const excluded = excludeIds
     ? excludeIds instanceof Set
       ? excludeIds
       : new Set(excludeIds)
     : null;
-  const activePool = excluded && excluded.size ? pool.filter((item) => !excluded.has(item.id)) : pool;
-  const reviewDue = [];
+  const mix = levelMix ? normalizeVocabLevelMix(levelMix) : null;
+  const activePool = pool.filter((item) => {
+    if (excluded && excluded.size && excluded.has(item.id)) return false;
+    if (mix && VOCAB_MIX_LEVELS.includes(item?.level) && mix[item.level] <= 0) return false;
+    return true;
+  });
+  const reviewDueRaw = [];
   const unseen = [];
   for (const item of activePool) {
     const entry = srsMap[item.id];
     if (entry) {
-      if ((entry.dueAt || 0) <= now) reviewDue.push(item);
+      if ((entry.dueAt || 0) <= now) reviewDueRaw.push(item);
     } else {
       unseen.push(item);
     }
   }
   const seenCount = Array.isArray(seenTodayIds) ? seenTodayIds.length : 0;
   const remainingNew = Math.max(0, (dailyNewLimit ?? 20) - seenCount);
-  const newQueue = unseen.slice(0, remainingNew);
+  const reviewDue = mix ? interleaveVocabByMix(reviewDueRaw, mix) : reviewDueRaw;
+  const newQueue = mix ? interleaveVocabByMix(unseen, mix, remainingNew) : unseen.slice(0, remainingNew);
   return {
     reviewDue,
     newQueue,
@@ -1134,6 +1284,7 @@ export async function loadPersistedState() {
       if (remote && Object.keys(remote).length > 0) {
         const merged = mergeLearningStates(local, remote);
         merged.theme = normalizeTheme(merged.theme);
+        merged.vocabLevelMix = normalizeVocabLevelMix(merged.vocabLevelMix);
         merged.keybinds = resolveKeybinds(merged.keybinds);
         return merged;
       }
@@ -1143,6 +1294,7 @@ export async function loadPersistedState() {
   }
   const merged = { ...defaultState(), ...local };
   merged.theme = normalizeTheme(merged.theme);
+  merged.vocabLevelMix = normalizeVocabLevelMix(merged.vocabLevelMix);
   merged.keybinds = resolveKeybinds(merged.keybinds);
   merged.ttsConfig = resolveTtsConfig(merged.ttsConfig);
   return merged;

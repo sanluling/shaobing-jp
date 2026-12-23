@@ -90,12 +90,21 @@
         </div>
       </div>
 
-      <!-- Bencho Segmented Level Switch -->
-      <div class="level-switch" role="group" aria-label="备考级别切换">
-        <button class="seg-btn active" data-level="ALL">全部</button>
-        <button class="seg-btn" data-level="N3">N3</button>
-        <button class="seg-btn" data-level="N2">N2</button>
-        <button class="seg-btn" data-level="N1">N1</button>
+      <!-- Bencho Segmented Level Switch + Desktop Mix Popover -->
+      <div class="level-switch-anchor" id="level-switch-anchor">
+        <div class="level-switch" role="group" aria-label="备考级别切换">
+          <button class="seg-btn active" type="button" data-level="ALL" aria-haspopup="dialog" aria-expanded="false"><span>混排</span><span class="seg-caret" aria-hidden="true">▾</span></button>
+          <button class="seg-btn" type="button" data-level="N3">N3</button>
+          <button class="seg-btn" type="button" data-level="N2">N2</button>
+          <button class="seg-btn" type="button" data-level="N1">N1</button>
+        </div>
+        <div class="vocab-mix-popover hidden" id="vocab-mix-popover" role="dialog" aria-label="词库混排比例">
+          <div class="mix-panel-head">
+            <span class="mix-panel-title">词库混排比例</span>
+            <span class="mix-panel-sub">松手即重排词汇队列</span>
+          </div>
+          <div class="mix-controls-host" data-mix-host="popover"></div>
+        </div>
       </div>
 
       <div class="topbar-right">
@@ -471,10 +480,13 @@
         <div class="settings-block">
           <span class="mini-label" style="margin-bottom:6px;">备考级别</span>
           <div class="level-switch settings-level-switch" role="group" aria-label="备考级别切换">
-            <button class="seg-btn active" data-level="ALL">全部</button>
-            <button class="seg-btn" data-level="N3">N3</button>
-            <button class="seg-btn" data-level="N2">N2</button>
-            <button class="seg-btn" data-level="N1">N1</button>
+            <button class="seg-btn active" type="button" data-level="ALL">混排</button>
+            <button class="seg-btn" type="button" data-level="N3">N3</button>
+            <button class="seg-btn" type="button" data-level="N2">N2</button>
+            <button class="seg-btn" type="button" data-level="N1">N1</button>
+          </div>
+          <div class="settings-mix-wrap" id="settings-vocab-mix-wrap">
+            <div class="mix-controls-host" data-mix-host="settings"></div>
           </div>
         </div>
 
@@ -626,6 +638,21 @@
           <video id="easter-video" class="easter-video" controls playsinline preload="none" src="/easter/xinning-treasure.mp4"></video>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Mobile Vocab Mix Bottom Sheet -->
+  <div class="mix-sheet-backdrop hidden" id="vocab-mix-sheet" role="dialog" aria-modal="true" aria-labelledby="vocab-mix-sheet-title">
+    <div class="mix-sheet-card">
+      <div class="mix-sheet-handle" aria-hidden="true"><span></span></div>
+      <div class="modal-head" style="margin-bottom:10px;">
+        <div>
+          <h2 id="vocab-mix-sheet-title">🎚 词库混排比例</h2>
+          <div class="muted" style="font-size:12px;margin-top:2px;">自由调配 N3 / N2 / N1 权重，松手即重排词汇队列</div>
+        </div>
+        <button class="close-btn" id="btn-close-mix-sheet" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="mix-controls-host" data-mix-host="sheet"></div>
     </div>
   </div>
 

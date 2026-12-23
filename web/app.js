@@ -38,6 +38,12 @@ import {
   getThemeMode,
   getThemePalette,
   resolveThemeId,
+  APP_SW_VERSION,
+  VOCAB_MIX_LEVELS,
+  VOCAB_MIX_PRESETS,
+  normalizeVocabLevelMix,
+  getVocabMixPercentages,
+  interleaveVocabByMix,
   loadPersistedState,
   persistState,
   setBackendMode,
@@ -399,6 +405,7 @@ function openMobileSettingsModal() {
   const furiMob = document.getElementById("toggle-furigana-mobile");
   if (furiMob) furiMob.checked = state.showFurigana;
   renderThemePickerActiveState(getActiveTheme());
+  syncVocabMixUI();
   const voiceLbl = document.getElementById("ms-voice-status");
   if (voiceLbl) {
     const cfg = getTtsConfig();
@@ -409,6 +416,44 @@ function openMobileSettingsModal() {
 
 function closeMobileSettingsModal() {
   document.getElementById("mobile-settings-modal")?.classList.add("hidden");
+}
+
+function isVocabMixPopoverOpen() {
+  const pop = document.getElementById("vocab-mix-popover");
+  return Boolean(pop && !pop.classList.contains("hidden"));
+}
+
+function openVocabMixPopover() {
+  const pop = document.getElementById("vocab-mix-popover");
+  const anchor = document.getElementById("level-switch-anchor");
+  if (!pop) return;
+  syncVocabMixUI();
+  pop.classList.remove("hidden");
+  anchor?.classList.add("open");
+  anchor?.querySelector('.seg-btn[data-level="ALL"]')?.setAttribute("aria-expanded", "true");
+}
+
+function closeVocabMixPopover() {
+  const pop = document.getElementById("vocab-mix-popover");
+  const anchor = document.getElementById("level-switch-anchor");
+  pop?.classList.add("hidden");
+  anchor?.classList.remove("open");
+  anchor?.querySelector('.seg-btn[data-level="ALL"]')?.setAttribute("aria-expanded", "false");
+}
+
+function toggleVocabMixPopover() {
+  if (isVocabMixPopoverOpen()) closeVocabMixPopover();
+  else openVocabMixPopover();
+}
+
+function openVocabMixSheet() {
+  sfx("open");
+  syncVocabMixUI();
+  document.getElementById("vocab-mix-sheet")?.classList.remove("hidden");
+}
+
+function closeVocabMixSheet() {
+  document.getElementById("vocab-mix-sheet")?.classList.add("hidden");
 }
 
 function openVoiceModal() {
@@ -469,11 +514,30 @@ function markSeenNewToday(kind, id) {
   if (!arr.includes(id)) arr.push(id);
 }
 
+function getActiveVocabMix() {
+  return normalizeVocabLevelMix(state?.vocabLevelMix);
+}
+
+function filterVocabByLevelAndMix(items) {
+  if (state.levelFilter !== "ALL") return filteredByLevel(items);
+  const mix = getActiveVocabMix();
+  return items.filter((item) => !VOCAB_MIX_LEVELS.includes(item?.level) || mix[item.level] > 0);
+}
+
 function getVocabPoolByFilters() {
-  let pool = filteredByLevel(allVocab());
+  let pool = filterVocabByLevelAndMix(allVocab());
   if (ui.vocabFreqFilter === "精讲") pool = pool.filter((v) => v.featured || v.custom);
   else if (ui.vocabFreqFilter !== "ALL") pool = pool.filter((v) => v.freq === ui.vocabFreqFilter);
   return pool;
+}
+
+function getVocabPracticeAllPool() {
+  const remSet = new Set(state.rememberedVocab || []);
+  let pool = getVocabPoolByFilters().filter((v) => !remSet.has(v.id));
+  if (state.levelFilter === "ALL") {
+    pool = interleaveVocabByMix(pool, getActiveVocabMix());
+  }
+  return reorderWithDeferred(pool, ui.vocabDeferredIds);
 }
 
 function getVocabDailyQueue() {
@@ -484,7 +548,8 @@ function getVocabDailyQueue() {
     getSeenToday("vocab"),
     limit,
     Date.now(),
-    state.rememberedVocab
+    state.rememberedVocab,
+    state.levelFilter === "ALL" ? getActiveVocabMix() : null
   );
   info.queue = reorderWithDeferred(info.queue, ui.vocabDeferredIds);
   return info;
@@ -531,7 +596,7 @@ function setVocabRemembered(id, next, { resetAsAgain = false } = {}) {
 }
 
 function filterVocabList(items, { status = "ALL", freq = "ALL" } = {}) {
-  let pool = filteredByLevel(items);
+  let pool = filterVocabByLevelAndMix(items);
   if (freq === "精讲") pool = pool.filter((v) => v.featured || v.custom);
   else if (freq !== "ALL") pool = pool.filter((v) => v.freq === freq);
 
@@ -558,7 +623,7 @@ function getStudiedChallengeVocab() {
 
 function rebuildVocabChallenge() {
   const studied = getStudiedChallengeVocab();
-  const pool = filteredByLevel(allVocab());
+  const pool = filterVocabByLevelAndMix(allVocab());
   ui.challengeQueue = buildVocabChallengeQuestions({
     studied,
     distractorPool: pool,
@@ -579,6 +644,7 @@ function filteredByLevel(items) {
 function setLevelFilter(level) {
   sfx("tap");
   state.levelFilter = level;
+  if (level !== "ALL") closeVocabMixPopover();
   ui.vocabCardId = null;
   ui.grammarCardId = null;
   ui.vocabPracticeAll = false;
@@ -587,8 +653,150 @@ function setLevelFilter(level) {
   rebuildQuizQueue();
   persistState(state);
   applyThemeAndFurigana();
+  syncVocabMixUI();
   updateBadges();
   render();
+}
+
+let _lastMixZeroToastAt = 0;
+
+function formatVocabMixSummaryHtml(mix) {
+  const pct = getVocabMixPercentages(mix);
+  return `<span class="mobile-mix-tag">混排</span><span>N3 ${pct.N3}% / N2 ${pct.N2}% / N1 ${pct.N1}%</span>`;
+}
+
+function isSameMixRatio(a, b) {
+  return (
+    a.N3 * b.N2 === a.N2 * b.N3 &&
+    a.N2 * b.N1 === a.N1 * b.N2 &&
+    a.N3 * b.N1 === a.N1 * b.N3
+  );
+}
+
+function syncVocabMixUI(mixOverride = null) {
+  const mix = normalizeVocabLevelMix(mixOverride || state?.vocabLevelMix);
+  const pct = getVocabMixPercentages(mix);
+  document.querySelectorAll(".mix-controls-host").forEach((host) => {
+    for (const lv of VOCAB_MIX_LEVELS) {
+      const seg = host.querySelector(`[data-mix-bar="${lv}"]`);
+      if (seg) {
+        seg.style.width = `${pct[lv]}%`;
+        seg.classList.toggle("zero", pct[lv] === 0);
+      }
+      const input = host.querySelector(`input[data-mix-level="${lv}"]`);
+      if (input && Number(input.value) !== mix[lv]) {
+        input.value = String(mix[lv]);
+      }
+      const lbl = host.querySelector(`[data-mix-pct="${lv}"]`);
+      if (lbl) {
+        lbl.textContent = `${pct[lv]}%`;
+        lbl.classList.toggle("zero", pct[lv] === 0);
+      }
+    }
+    host.querySelectorAll("[data-mix-preset]").forEach((btn) => {
+      const preset = VOCAB_MIX_PRESETS.find((p) => p.id === btn.dataset.mixPreset);
+      btn.classList.toggle("active", Boolean(preset && isSameMixRatio(mix, preset.mix)));
+    });
+  });
+
+  const settingsWrap = document.getElementById("settings-vocab-mix-wrap");
+  if (settingsWrap) {
+    settingsWrap.classList.toggle("hidden", state?.levelFilter !== "ALL");
+  }
+
+  const mobSummary = document.getElementById("mobile-vocab-mix-summary");
+  if (mobSummary) {
+    mobSummary.innerHTML = formatVocabMixSummaryHtml(mix);
+  }
+}
+
+function updateVocabLevelMix(nextMix, { commit = true, guardLevel = null } = {}) {
+  const candidate = { ...getActiveVocabMix(), ...(nextMix && typeof nextMix === "object" ? nextMix : {}) };
+  const clamped = {};
+  let sum = 0;
+  for (const lv of VOCAB_MIX_LEVELS) {
+    const n = Number(candidate[lv]);
+    const val = Number.isFinite(n) ? Math.max(0, Math.min(10, Math.round(n))) : 0;
+    clamped[lv] = val;
+    sum += val;
+  }
+  if (sum <= 0) {
+    if (guardLevel && VOCAB_MIX_LEVELS.includes(guardLevel)) {
+      clamped[guardLevel] = 1;
+    } else {
+      Object.assign(clamped, normalizeVocabLevelMix(null));
+    }
+    const now = Date.now();
+    if (now - _lastMixZeroToastAt > 1200) {
+      _lastMixZeroToastAt = now;
+      toast("至少保留一个等级");
+    }
+  }
+  const normalized = normalizeVocabLevelMix(clamped);
+  state.vocabLevelMix = normalized;
+  syncVocabMixUI(normalized);
+  if (!commit) return normalized;
+
+  if (state.levelFilter !== "ALL") {
+    state.levelFilter = "ALL";
+  }
+  ui.vocabCardId = null;
+  ui.vocabBrowsePage = 1;
+  ui.challengeQueue = [];
+  persistState(state);
+  applyThemeAndFurigana();
+  syncVocabMixUI(normalized);
+  updateBadges();
+  render();
+  return normalized;
+}
+
+function mountVocabMixControls() {
+  const presetsHtml = VOCAB_MIX_PRESETS.map(
+    (p) => `<button class="mix-preset-btn" type="button" data-mix-preset="${escapeHtml(p.id)}">${escapeHtml(p.label)}</button>`
+  ).join("");
+  const slidersHtml = VOCAB_MIX_LEVELS.map((lv) => {
+    const low = lv.toLowerCase();
+    return `
+      <div class="mix-row">
+        <span class="pill ${low} mix-lv-pill">${lv}</span>
+        <input class="mix-range ${low}" type="range" min="0" max="10" step="1" value="1" data-mix-level="${lv}" aria-label="${lv} 混排权重" />
+        <span class="mix-pct" data-mix-pct="${lv}">33%</span>
+      </div>`;
+  }).join("");
+  const tpl = `
+    <div class="mix-controls">
+      <div class="mix-bar" aria-hidden="true">
+        <span class="mix-bar-seg n3" data-mix-bar="N3"></span>
+        <span class="mix-bar-seg n2" data-mix-bar="N2"></span>
+        <span class="mix-bar-seg n1" data-mix-bar="N1"></span>
+      </div>
+      <div class="mix-presets">${presetsHtml}</div>
+      <div class="mix-sliders">${slidersHtml}</div>
+    </div>`;
+
+  document.querySelectorAll(".mix-controls-host").forEach((host) => {
+    host.innerHTML = tpl;
+    host.querySelectorAll("[data-mix-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const preset = VOCAB_MIX_PRESETS.find((p) => p.id === btn.dataset.mixPreset);
+        if (!preset) return;
+        sfx("tap");
+        updateVocabLevelMix(preset.mix, { commit: true });
+      });
+    });
+    host.querySelectorAll("input[data-mix-level]").forEach((input) => {
+      const lv = input.dataset.mixLevel;
+      input.addEventListener("input", () => {
+        updateVocabLevelMix({ [lv]: Number(input.value) }, { commit: false, guardLevel: lv });
+      });
+      input.addEventListener("change", () => {
+        sfx("tap");
+        updateVocabLevelMix({ [lv]: Number(input.value) }, { commit: true, guardLevel: lv });
+      });
+    });
+  });
+  syncVocabMixUI();
 }
 
 function logStudy(type, count = 1) {
@@ -741,6 +949,7 @@ function applyThemeAndFurigana() {
   document.querySelectorAll(".seg-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.level === state.levelFilter);
   });
+  syncVocabMixUI();
   syncGlobalSfxSliders();
 }
 
@@ -1036,7 +1245,7 @@ function buildHeatmapCols() {
 }
 
 function renderDashboard() {
-  const vocabList = filteredByLevel(allVocab());
+  const vocabList = filterVocabByLevelAndMix(allVocab());
   const grammarList = filteredByLevel(GRAMMAR_DATA);
   const vQueue = getVocabDailyQueue();
   const gQueue = getGrammarDailyQueue();
@@ -1279,11 +1488,7 @@ function renderStudyStyleControlsHtml() {
 
 function pickCurrentVocabCard() {
   const info = getVocabDailyQueue();
-  const remSet = new Set(state.rememberedVocab || []);
-  const practicePool = getVocabPoolByFilters().filter((v) => !remSet.has(v.id));
-  const activePool = ui.vocabPracticeAll
-    ? reorderWithDeferred(practicePool, ui.vocabDeferredIds)
-    : info.queue;
+  const activePool = ui.vocabPracticeAll ? getVocabPracticeAllPool() : info.queue;
   if (!activePool.length) return { card: null, upcoming: [], ...info };
   let idx = activePool.findIndex((v) => v.id === ui.vocabCardId);
   if (idx === -1) {
@@ -1408,9 +1613,17 @@ function renderVocabBrowseHtml() {
 }
 
 function renderVocab() {
-  const totalInLevel = filteredByLevel(allVocab()).length;
+  const totalInLevel = filterVocabByLevelAndMix(allVocab()).length;
   const studiedCount = getStudiedChallengeVocab().length;
+  const mobileMixBar =
+    state.levelFilter === "ALL"
+      ? `<button class="mobile-vocab-mix-bar" id="btn-mobile-vocab-mix" type="button" aria-label="调整词库混排比例">
+          <span class="mobile-mix-summary" id="mobile-vocab-mix-summary">${formatVocabMixSummaryHtml(getActiveVocabMix())}</span>
+          <span class="mobile-mix-action">调配 ▾</span>
+        </button>`
+      : "";
   const subtabs = `
+    ${mobileMixBar}
     <div class="row-gap subtabs-header" style="justify-content:space-between;margin-bottom:14px;">
       <div class="subtabs" style="margin-bottom:0;">
         <button class="subtab ${ui.vocabTab === "srs" ? "active" : ""}" data-vtab="srs">艾宾浩斯 SRS 刷卡</button>
@@ -1893,9 +2106,7 @@ function skipCurrentVocab() {
   const { card } = pickCurrentVocabCard();
   if (!card) return;
   const info = getVocabDailyQueue();
-  const pool = ui.vocabPracticeAll
-    ? reorderWithDeferred(getVocabPoolByFilters(), ui.vocabDeferredIds)
-    : info.queue;
+  const pool = ui.vocabPracticeAll ? getVocabPracticeAllPool() : info.queue;
   if (pool.length <= 1) {
     toast("当前队列仅剩这一张词卡");
     return;
@@ -1903,9 +2114,7 @@ function skipCurrentVocab() {
   sfx("tap");
   ui.vocabDeferredIds = ui.vocabDeferredIds.filter((id) => id !== card.id);
   ui.vocabDeferredIds.push(card.id);
-  const reordered = ui.vocabPracticeAll
-    ? reorderWithDeferred(getVocabPoolByFilters(), ui.vocabDeferredIds)
-    : getVocabDailyQueue().queue;
+  const reordered = ui.vocabPracticeAll ? getVocabPracticeAllPool() : getVocabDailyQueue().queue;
   ui.vocabCardId = reordered[0]?.id || null;
   ui.vocabFlipped = false;
   render();
@@ -1928,9 +2137,7 @@ function rateCurrentVocab(quality) {
   persistState(state);
 
   const info = getVocabDailyQueue();
-  const activePool = ui.vocabPracticeAll
-    ? reorderWithDeferred(getVocabPoolByFilters(), ui.vocabDeferredIds)
-    : info.queue;
+  const activePool = ui.vocabPracticeAll ? getVocabPracticeAllPool() : info.queue;
   const idx = activePool.findIndex((v) => v.id === card.id);
   const next = activePool[(idx + 1) % activePool.length] || activePool[0] || null;
   const nextId = next ? next.id : null;
@@ -4189,7 +4396,7 @@ function render() {
   if (currentView === "dashboard") {
     const canvas = document.getElementById("knowledge-sphere");
     if (canvas) {
-      const vocabList = filteredByLevel(allVocab());
+      const vocabList = filterVocabByLevelAndMix(allVocab());
       const mastered = vocabList.filter((v) => (state.srsVocab[v.id]?.reps || 0) >= 2).length;
       const n1Cnt = vocabList.filter((v) => v.level === "N1").length;
       unmountSphere = mountDataSphere(canvas, {
@@ -4318,6 +4525,7 @@ function bindViewEvents(root) {
       render();
     });
   });
+  document.getElementById("btn-mobile-vocab-mix")?.addEventListener("click", openVocabMixSheet);
   const vfSel = document.getElementById("vocab-freq-select");
   if (vfSel) {
     vfSel.addEventListener("change", () => {
@@ -5453,10 +5661,15 @@ async function init() {
   setSyncListener(({ status, detail, syncedState }) => {
     if (syncedState && syncedState !== state) {
       const prevTheme = getActiveTheme();
+      const prevMix = JSON.stringify(getActiveVocabMix());
+      const prevLevel = state.levelFilter;
       state = syncedState;
       applyThemeAndFurigana();
       updateBadges();
-      if (getActiveTheme() !== prevTheme && currentView === "dashboard") render();
+      const mixChanged = prevMix !== JSON.stringify(getActiveVocabMix()) || prevLevel !== state.levelFilter;
+      if ((getActiveTheme() !== prevTheme && currentView === "dashboard") || (mixChanged && (currentView === "vocab" || currentView === "dashboard"))) {
+        render();
+      }
     }
     updateCloudSyncBadge(status, detail);
   });
@@ -5585,10 +5798,36 @@ async function init() {
   // Liquid Create floating menu
   initLiquidCreate();
 
-  // Level switcher
+  // Level switcher & Vocab Mix Controls (Desktop Popover / Settings / Mobile Sheet)
+  mountVocabMixControls();
+  const levelAnchor = document.getElementById("level-switch-anchor");
   document.querySelectorAll(".seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => setLevelFilter(btn.dataset.level));
+    btn.addEventListener("click", (e) => {
+      const lv = btn.dataset.level;
+      const inTopbar = Boolean(btn.closest("#level-switch-anchor"));
+      if (inTopbar && lv === "ALL") {
+        const clickedCaret = Boolean(e.target.closest(".seg-caret"));
+        if (state.levelFilter === "ALL") {
+          sfx("tap");
+          toggleVocabMixPopover();
+        } else {
+          setLevelFilter("ALL");
+          if (clickedCaret) openVocabMixPopover();
+        }
+        return;
+      }
+      setLevelFilter(lv);
+    });
   });
+  document.addEventListener("click", (e) => {
+    if (!isVocabMixPopoverOpen()) return;
+    if (levelAnchor && levelAnchor.contains(e.target)) return;
+    closeVocabMixPopover();
+  });
+
+  const mixSheet = document.getElementById("vocab-mix-sheet");
+  document.getElementById("btn-close-mix-sheet")?.addEventListener("click", () => { sfx("tap"); closeVocabMixSheet(); });
+  mixSheet?.addEventListener("click", (e) => { if (e.target === mixSheet) closeVocabMixSheet(); });
 
   // Mobile Global Settings Modal (Gear)
   const mobileSettingsModal = document.getElementById("mobile-settings-modal");
@@ -5886,7 +6125,7 @@ async function init() {
 
   // Developer Inspector & AI Feedback Debug Mode
   debugCtrl = initDebugMode({
-    swVersion: "shaobing-jp-static-v15",
+    swVersion: APP_SW_VERSION,
     toast,
     getSnapshot: () => {
       const cfg = getTtsConfig();
@@ -5982,6 +6221,8 @@ async function init() {
       closeSyncModal();
       closeVoiceModal();
       closeMobileSettingsModal();
+      closeVocabMixPopover();
+      closeVocabMixSheet();
       closeEasterModal();
       if (typing) document.activeElement.blur();
       return;
@@ -5989,8 +6230,9 @@ async function init() {
     const syncModalOpen = syncModal && !syncModal.classList.contains("hidden");
     const voiceModalOpen = voiceModal && !voiceModal.classList.contains("hidden");
     const msModalOpen = mobileSettingsModal && !mobileSettingsModal.classList.contains("hidden");
+    const mixSheetOpen = mixSheet && !mixSheet.classList.contains("hidden");
     const easterModalOpen = easterModal && !easterModal.classList.contains("hidden");
-    if (typing || modalOpen || syncModalOpen || voiceModalOpen || msModalOpen || easterModalOpen) return;
+    if (typing || modalOpen || syncModalOpen || voiceModalOpen || msModalOpen || mixSheetOpen || easterModalOpen) return;
 
     if (e.key === "/") {
       e.preventDefault();

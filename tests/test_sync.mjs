@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   mergeLearningStates,
   resolveSyncUrl,
@@ -23,6 +26,12 @@ import {
   getThemeMode,
   getThemePalette,
   resolveThemeId,
+  APP_SW_VERSION,
+  DEFAULT_VOCAB_LEVEL_MIX,
+  VOCAB_MIX_PRESETS,
+  normalizeVocabLevelMix,
+  getVocabMixPercentages,
+  interleaveVocabByMix,
   defaultState
 } from "../web/lib.js";
 import worker from "../worker/index.js";
@@ -508,5 +517,106 @@ assert.equal(rangeRes.headers.get("Content-Range"), "bytes 767998-768001/6062550
 assert.equal(rangeRes.headers.get("Content-Type"), "video/mp4");
 const bytes = new Uint8Array(await rangeRes.arrayBuffer());
 assert.deepEqual(Array.from(bytes), [1, 0xaa, 0xbb, 2], "cross-chunk byte splice is exact");
+
+// 13. Vocab level mix normalization, largest-remainder percentages & SWRR interleaving
+assert.deepEqual(defaultState().vocabLevelMix, DEFAULT_VOCAB_LEVEL_MIX);
+assert.ok(VOCAB_MIX_PRESETS.length >= 3, "at least 3 vocab mix presets exist");
+assert.deepEqual(normalizeVocabLevelMix(null), { N3: 1, N2: 1, N1: 1 });
+assert.deepEqual(normalizeVocabLevelMix({ N3: 0, N2: 0, N1: 0 }), { N3: 1, N2: 1, N1: 1 }, "all-zero mix falls back to balanced");
+assert.deepEqual(normalizeVocabLevelMix({ N3: -5, N2: 3.6, N1: 99 }), { N3: 0, N2: 4, N1: 10 }, "weights clamp to 0..10 integers");
+
+const pctBal = getVocabMixPercentages({ N3: 1, N2: 1, N1: 1 });
+assert.equal(pctBal.N3 + pctBal.N2 + pctBal.N1, 100, "balanced percentages sum strictly to 100");
+assert.deepEqual(getVocabMixPercentages({ N3: 2, N2: 6, N1: 2 }), { N3: 20, N2: 60, N1: 20 });
+assert.deepEqual(getVocabMixPercentages({ N3: 1, N2: 3, N1: 6 }), { N3: 10, N2: 30, N1: 60 });
+const pctZeroN3 = getVocabMixPercentages({ N3: 0, N2: 1, N1: 2 });
+assert.equal(pctZeroN3.N3, 0, "zero-weight level strictly outputs 0%");
+assert.equal(pctZeroN3.N2 + pctZeroN3.N1, 100);
+assert.deepEqual(getVocabMixPercentages({ N3: 0, N2: 0, N1: 7 }), { N3: 0, N2: 0, N1: 100 });
+
+const mkPool = (n3, n2, n1, extra = []) => [
+  ...Array.from({ length: n3 }, (_, i) => ({ id: `n3-${i + 1}`, level: "N3" })),
+  ...Array.from({ length: n2 }, (_, i) => ({ id: `n2-${i + 1}`, level: "N2" })),
+  ...Array.from({ length: n1 }, (_, i) => ({ id: `n1-${i + 1}`, level: "N1" })),
+  ...extra
+];
+
+// Exact quota + smooth interleaving (no clumping) + deterministic output
+const mixPool = mkPool(10, 10, 10);
+const out262 = interleaveVocabByMix(mixPool, { N3: 2, N2: 6, N1: 2 }, 10);
+const out262Again = interleaveVocabByMix(mixPool, { N3: 2, N2: 6, N1: 2 }, 10);
+assert.deepEqual(out262.map((x) => x.id), out262Again.map((x) => x.id), "interleaving is deterministic");
+assert.equal(out262.length, 10);
+assert.equal(out262.filter((x) => x.level === "N3").length, 2);
+assert.equal(out262.filter((x) => x.level === "N2").length, 6);
+assert.equal(out262.filter((x) => x.level === "N1").length, 2);
+let maxRun = 1;
+let curRun = 1;
+for (let i = 1; i < out262.length; i++) {
+  curRun = out262[i].level === out262[i - 1].level ? curRun + 1 : 1;
+  if (curRun > maxRun) maxRun = curRun;
+}
+assert.ok(maxRun <= 2, `SWRR avoids clumping for 2:6:2 (maxRun=${maxRun})`);
+
+// Pool exhaustion redistributes remaining quota proportionally to non-empty buckets
+const scarceN2 = mkPool(10, 2, 10);
+const redir = interleaveVocabByMix(scarceN2, { N3: 2, N2: 6, N1: 2 }, 10);
+assert.equal(redir.length, 10);
+assert.equal(redir.filter((x) => x.level === "N2").length, 2);
+assert.equal(redir.filter((x) => x.level === "N3").length, 4);
+assert.equal(redir.filter((x) => x.level === "N1").length, 4);
+
+// Non-N3/N2/N1 fallback items (e.g. CSV N4/N5) are never dropped
+const withFallback = mkPool(3, 3, 3, [{ id: "n4-1", level: "N4" }, { id: "custom-1", level: "" }]);
+const fullMixed = interleaveVocabByMix(withFallback, { N3: 0, N2: 1, N1: 1 });
+assert.equal(fullMixed.filter((x) => x.level === "N3").length, 0, "zero-weight N3 excluded");
+assert.ok(fullMixed.some((x) => x.id === "n4-1"), "N4 fallback item preserved");
+assert.ok(fullMixed.some((x) => x.id === "custom-1"), "unleveled fallback item preserved");
+
+// buildDailySrsQueue with levelMix: due reviews first, zero-weight filtered, new cards mixed by quota
+const srsPool = mkPool(6, 6, 6);
+const srsMap = {
+  "n3-1": { dueAt: 100 },
+  "n2-1": { dueAt: 100 },
+  "n2-2": { dueAt: 100 },
+  "n1-1": { dueAt: 100 }
+};
+const mixedDaily = buildDailySrsQueue(srsPool, srsMap, [], 4, 1000, null, { N3: 0, N2: 3, N1: 1 });
+assert.equal(mixedDaily.queue.some((x) => x.level === "N3"), false, "N3 filtered from both due and new queues");
+assert.equal(mixedDaily.reviewDue.length, 3, "all active due reviews kept");
+assert.equal(mixedDaily.newQueue.length, 4, "daily new quota respected");
+assert.equal(mixedDaily.newQueue.filter((x) => x.level === "N2").length, 3, "new queue follows 3:1 N2 share");
+assert.equal(mixedDaily.newQueue.filter((x) => x.level === "N1").length, 1, "new queue follows 3:1 N1 share");
+assert.deepEqual(
+  mixedDaily.queue.slice(0, 3).map((x) => x.id).sort(),
+  ["n1-1", "n2-1", "n2-2"],
+  "all due reviews stay ahead of new cards"
+);
+assert.equal(mixedDaily.totalPool, 12, "totalPool excludes zero-weight N3");
+
+// mergeLearningStates backward-compatible vocabLevelMix merge
+const mixLegacyBoth = mergeLearningStates({ _updatedAt: 1000 }, { _updatedAt: 2000 });
+assert.deepEqual(mixLegacyBoth.vocabLevelMix, { N3: 1, N2: 1, N1: 1 }, "legacy states without vocabLevelMix get default");
+const mixLwwRemote = mergeLearningStates(
+  { _updatedAt: 1000, vocabLevelMix: { N3: 2, N2: 6, N1: 2 } },
+  { _updatedAt: 3000, vocabLevelMix: { N3: 1, N2: 3, N1: 6 } }
+);
+assert.deepEqual(mixLwwRemote.vocabLevelMix, { N3: 1, N2: 3, N1: 6 }, "newer remote vocabLevelMix wins LWW");
+const mixLegacyNewerPreservesExisting = mergeLearningStates(
+  { _updatedAt: 1000, vocabLevelMix: { N3: 2, N2: 6, N1: 2 } },
+  { _updatedAt: 3000 }
+);
+assert.deepEqual(
+  mixLegacyNewerPreservesExisting.vocabLevelMix,
+  { N3: 2, N2: 6, N1: 2 },
+  "older client without vocabLevelMix does not clobber existing mix with defaults"
+);
+
+// 14. Static consistency: lib.js APP_SW_VERSION === sw.js CACHE_NAME
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const swSource = fs.readFileSync(path.join(__dirname, "../web/sw.js"), "utf8");
+const swMatch = swSource.match(/const\s+CACHE_NAME\s*=\s*["']([^"']+)["']/);
+assert.ok(swMatch, "sw.js declares CACHE_NAME");
+assert.equal(swMatch[1], APP_SW_VERSION, "sw.js CACHE_NAME strictly matches lib.js APP_SW_VERSION");
 
 console.log("CLOUD_SYNC_TESTS_OK");
