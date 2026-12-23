@@ -15,9 +15,14 @@ import {
   isThreeConsecutiveCorrect,
   computeNextSrs,
   resolveStudyFontScale,
+  THEME_PALETTES,
   VALID_THEMES,
   THEME_META_COLORS,
+  THEME_LABELS,
   normalizeTheme,
+  getThemeMode,
+  getThemePalette,
+  resolveThemeId,
   defaultState
 } from "../web/lib.js";
 import worker from "../worker/index.js";
@@ -270,19 +275,69 @@ assert.equal(lapse.lapses, 1);
 // 9. Study card appearance settings (font scale clamp + cloud merge)
 const defStyle = defaultState();
 assert.equal(defStyle.theme, "default", "default theme is default");
-assert.deepEqual(VALID_THEMES, ["default", "washi", "matcha", "sakura", "midnight"]);
+assert.equal(THEME_PALETTES.length, 8, "8 theme palettes defined");
+assert.deepEqual(VALID_THEMES, [
+  "default",
+  "midnight",
+  "washi",
+  "washi-dark",
+  "matcha",
+  "matcha-dark",
+  "sakura",
+  "sakura-dark",
+  "miku",
+  "miku-dark",
+  "fuji",
+  "fuji-dark",
+  "amber",
+  "amber-dark",
+  "sumi",
+  "sumi-dark"
+]);
 assert.equal(normalizeTheme("light"), "default", "legacy light maps to default");
 assert.equal(normalizeTheme("dark"), "midnight", "legacy dark maps to midnight");
 assert.equal(normalizeTheme("unknown-theme"), "default", "invalid theme falls back to default");
-for (const t of VALID_THEMES) {
-  assert.equal(normalizeTheme(t), t);
-  assert.match(THEME_META_COLORS[t], /^#[0-9a-fA-F]{6}$/);
+for (const pal of THEME_PALETTES) {
+  assert.equal(normalizeTheme(pal.lightId), pal.lightId);
+  assert.equal(normalizeTheme(pal.darkId), pal.darkId);
+  assert.match(THEME_META_COLORS[pal.lightId], /^#[0-9a-fA-F]{6}$/);
+  assert.match(THEME_META_COLORS[pal.darkId], /^#[0-9a-fA-F]{6}$/);
+  assert.ok(THEME_LABELS[pal.lightId].endsWith("・日"));
+  assert.ok(THEME_LABELS[pal.darkId].endsWith("・夜"));
+  assert.equal(getThemeMode(pal.lightId), "light");
+  assert.equal(getThemeMode(pal.darkId), "dark");
+  assert.equal(getThemePalette(pal.lightId), pal.id);
+  assert.equal(getThemePalette(pal.darkId), pal.id);
+  assert.equal(resolveThemeId(pal.id, "light"), pal.lightId);
+  assert.equal(resolveThemeId(pal.id, "dark"), pal.darkId);
 }
+assert.equal(resolveThemeId("default", "dark"), "midnight", "default dark maps to midnight");
+assert.equal(resolveThemeId("default", "light"), "default", "default light maps to default");
+assert.equal(resolveThemeId("miku", "dark"), "miku-dark", "miku dark maps to miku-dark");
+assert.equal(resolveThemeId("miku", "light"), "miku", "miku light maps to miku");
+assert.equal(getThemeMode("light"), "light", "legacy light mode resolves to light");
+assert.equal(getThemeMode("dark"), "dark", "legacy dark mode resolves to dark");
+assert.equal(getThemePalette("dark"), "default", "legacy dark palette resolves to default");
+assert.equal(resolveThemeId("non-existent", "dark"), "midnight", "invalid palette falls back to default dark");
+assert.equal(resolveThemeId("miku", "invalid-mode"), "miku", "invalid mode falls back to light");
+assert.equal(resolveThemeId(null, undefined), "default", "null/undefined palette & mode fall back to default");
 const mergedThemeWashi = mergeLearningStates(
   { _updatedAt: 1000, theme: "sakura" },
   { _updatedAt: 2000, theme: "washi" }
 );
 assert.equal(mergedThemeWashi.theme, "washi", "newer valid remote theme preserved");
+const mergedThemeMikuDark = mergeLearningStates(
+  { _updatedAt: 5000, theme: "miku", themeUpdatedAt: 1500 },
+  { _updatedAt: 2000, theme: "miku-dark", themeUpdatedAt: 3000 }
+);
+assert.equal(mergedThemeMikuDark.theme, "miku-dark", "newer remote miku-dark themeUpdatedAt preserved");
+assert.equal(mergedThemeMikuDark.themeUpdatedAt, 3000);
+const mergedThemeFuji = mergeLearningStates(
+  { _updatedAt: 2000, theme: "fuji-dark", themeUpdatedAt: 4500 },
+  { _updatedAt: 8000, theme: "amber", themeUpdatedAt: 3200 }
+);
+assert.equal(mergedThemeFuji.theme, "fuji-dark", "newer local fuji-dark themeUpdatedAt wins over remote amber");
+assert.equal(mergedThemeFuji.themeUpdatedAt, 4500);
 const mergedThemeInvalid = mergeLearningStates(
   { _updatedAt: 1000, theme: "matcha" },
   { _updatedAt: 2000, theme: "neon-invalid" }

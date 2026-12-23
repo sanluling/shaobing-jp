@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ja" data-theme="default">
+<html lang="ja" data-theme="default" data-mode="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -13,13 +13,43 @@
   <meta name="theme-color" content="#f4f4f5" />
   <script>
     (function () {
-      var valid = ["default", "washi", "matcha", "sakura", "midnight"];
+      var valid = [
+        "default", "midnight",
+        "washi", "washi-dark",
+        "matcha", "matcha-dark",
+        "sakura", "sakura-dark",
+        "miku", "miku-dark",
+        "fuji", "fuji-dark",
+        "amber", "amber-dark",
+        "sumi", "sumi-dark"
+      ];
+      var darkSet = {
+        midnight: 1,
+        "washi-dark": 1,
+        "matcha-dark": 1,
+        "sakura-dark": 1,
+        "miku-dark": 1,
+        "fuji-dark": 1,
+        "amber-dark": 1,
+        "sumi-dark": 1
+      };
       var colors = {
         default: "#f4f4f5",
+        midnight: "#111827",
         washi: "#F7F3EA",
+        "washi-dark": "#1A1714",
         matcha: "#F1F5F0",
+        "matcha-dark": "#121A15",
         sakura: "#FDF6F7",
-        midnight: "#111827"
+        "sakura-dark": "#1C1418",
+        miku: "#EDF7F7",
+        "miku-dark": "#101518",
+        fuji: "#F5F3FA",
+        "fuji-dark": "#14121E",
+        amber: "#FBF6EE",
+        "amber-dark": "#1A140F",
+        sumi: "#F7F7F7",
+        "sumi-dark": "#0C0C0E"
       };
       var norm = function (v) {
         if (v === "light") return "default";
@@ -34,6 +64,7 @@
         }
         var theme = saved || "default";
         document.documentElement.dataset.theme = theme;
+        document.documentElement.dataset.mode = darkSet[theme] ? "dark" : "light";
         var meta = document.querySelector('meta[name="theme-color"]');
         if (meta && colors[theme]) meta.setAttribute("content", colors[theme]);
       } catch (e) {}
@@ -464,44 +495,71 @@
 
         <div class="settings-block" id="theme-picker-block">
           <div class="theme-picker-head">
-            <span class="mini-label" style="margin:0;">外观配色</span>
-            <span class="theme-picker-current" id="ms-theme-status">默认极简</span>
+            <div class="theme-picker-title-wrap">
+              <span class="mini-label" style="margin:0;">外观配色</span>
+              <span class="theme-picker-current" id="ms-theme-status">默认极简・日</span>
+            </div>
+            <div class="theme-mode-switch" role="radiogroup" aria-label="切换白天或黑夜模式">
+              <button class="theme-mode-btn active" type="button" data-theme-mode="light" role="radio" aria-checked="true">☀️ 白天</button>
+              <button class="theme-mode-btn" type="button" data-theme-mode="dark" role="radio" aria-checked="false">🌙 黑夜</button>
+            </div>
           </div>
-          <div class="theme-grid" role="radiogroup" aria-label="选择外观配色">
-            <button class="theme-card active" type="button" data-theme-pick="default" role="radio" aria-checked="true">
+          <div class="theme-grid" role="radiogroup" aria-label="选择外观色系">
+            <button class="theme-card active" type="button" data-palette-pick="default" role="radio" aria-checked="true">
               <span class="theme-card-dots" aria-hidden="true">
                 <span class="theme-dot" style="background:#f4f4f5;"></span>
                 <span class="theme-dot" style="background:#2f4fd0;"></span>
               </span>
               <span class="theme-card-name">默认</span>
             </button>
-            <button class="theme-card" type="button" data-theme-pick="washi" role="radio" aria-checked="false">
+            <button class="theme-card" type="button" data-palette-pick="washi" role="radio" aria-checked="false">
               <span class="theme-card-dots" aria-hidden="true">
                 <span class="theme-dot" style="background:#F7F3EA;"></span>
                 <span class="theme-dot" style="background:#2F5D8C;"></span>
               </span>
               <span class="theme-card-name">和纸</span>
             </button>
-            <button class="theme-card" type="button" data-theme-pick="matcha" role="radio" aria-checked="false">
+            <button class="theme-card" type="button" data-palette-pick="matcha" role="radio" aria-checked="false">
               <span class="theme-card-dots" aria-hidden="true">
                 <span class="theme-dot" style="background:#F1F5F0;"></span>
                 <span class="theme-dot" style="background:#3D7A53;"></span>
               </span>
               <span class="theme-card-name">抹茶</span>
             </button>
-            <button class="theme-card" type="button" data-theme-pick="sakura" role="radio" aria-checked="false">
+            <button class="theme-card" type="button" data-palette-pick="sakura" role="radio" aria-checked="false">
               <span class="theme-card-dots" aria-hidden="true">
                 <span class="theme-dot" style="background:#FDF6F7;"></span>
                 <span class="theme-dot" style="background:#C45C7A;"></span>
               </span>
               <span class="theme-card-name">樱花</span>
             </button>
-            <button class="theme-card" type="button" data-theme-pick="midnight" role="radio" aria-checked="false">
+            <button class="theme-card" type="button" data-palette-pick="miku" role="radio" aria-checked="false">
               <span class="theme-card-dots" aria-hidden="true">
-                <span class="theme-dot" style="background:#111827;"></span>
-                <span class="theme-dot" style="background:#60A5FA;"></span>
+                <span class="theme-dot" style="background:#EDF7F7;"></span>
+                <span class="theme-dot" style="background:#39C5BB;"></span>
               </span>
-              <span class="theme-card-name">深夜</span>
+              <span class="theme-card-name">初音</span>
+            </button>
+            <button class="theme-card" type="button" data-palette-pick="fuji" role="radio" aria-checked="false">
+              <span class="theme-card-dots" aria-hidden="true">
+                <span class="theme-dot" style="background:#F5F3FA;"></span>
+                <span class="theme-dot" style="background:#6D4EC2;"></span>
+              </span>
+              <span class="theme-card-name">藤紫</span>
+            </button>
+            <button class="theme-card" type="button" data-palette-pick="amber" role="radio" aria-checked="false">
+              <span class="theme-card-dots" aria-hidden="true">
+                <span class="theme-dot" style="background:#FBF6EE;"></span>
+                <span class="theme-dot" style="background:#B45309;"></span>
+              </span>
+              <span class="theme-card-name">琥珀</span>
+            </button>
+            <button class="theme-card" type="button" data-palette-pick="sumi" role="radio" aria-checked="false">
+              <span class="theme-card-dots" aria-hidden="true">
+                <span class="theme-dot" style="background:#F7F7F7;"></span>
+                <span class="theme-dot" style="background:#18181B;"></span>
+              </span>
+              <span class="theme-card-name">纯墨</span>
             </button>
           </div>
           <label class="theme-sync-row" for="toggle-theme-sync">

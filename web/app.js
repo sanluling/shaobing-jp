@@ -30,9 +30,14 @@ import {
   resolveStudyFontScale,
   STUDY_FONT_SCALE_MIN,
   STUDY_FONT_SCALE_MAX,
+  THEME_PALETTES,
   VALID_THEMES,
   THEME_META_COLORS,
+  THEME_LABELS,
   normalizeTheme,
+  getThemeMode,
+  getThemePalette,
+  resolveThemeId,
   loadPersistedState,
   persistState,
   setBackendMode,
@@ -622,13 +627,7 @@ function updateBadges() {
 
 const LS_THEME_KEY = "shaobing_theme";
 const LS_THEME_SYNC_KEY = "shaobing_theme_sync"; // "1" 开启（默认） | "0" 本机独立
-const THEME_LABELS = {
-  default: "默认极简",
-  washi: "和纸米白",
-  matcha: "抹茶竹青",
-  sakura: "樱花雾粉",
-  midnight: "深夜墨蓝"
-};
+const THEME_PALETTE_MAP = new Map(THEME_PALETTES.map((p) => [p.id, p]));
 
 function isThemeSyncEnabled() {
   try {
@@ -665,10 +664,25 @@ function updateMetaThemeColor(themeId) {
 
 function renderThemePickerActiveState(themeId) {
   const safeTheme = normalizeTheme(themeId);
-  document.querySelectorAll("[data-theme-pick]").forEach((btn) => {
-    const active = btn.dataset.themePick === safeTheme;
+  const mode = getThemeMode(safeTheme);
+  const paletteId = getThemePalette(safeTheme);
+  document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
+    const active = btn.dataset.themeMode === mode;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-checked", active ? "true" : "false");
+  });
+  document.querySelectorAll("[data-palette-pick]").forEach((btn) => {
+    const palId = btn.dataset.palettePick;
+    const active = palId === paletteId;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+    const pal = THEME_PALETTE_MAP.get(palId);
+    if (pal) {
+      const dots = btn.querySelectorAll(".theme-dot");
+      const pair = mode === "dark" ? pal.darkDots : pal.lightDots;
+      if (dots[0] && pair[0]) dots[0].style.background = pair[0];
+      if (dots[1] && pair[1]) dots[1].style.background = pair[1];
+    }
   });
   const themeLbl = document.getElementById("ms-theme-status");
   if (themeLbl) themeLbl.textContent = THEME_LABELS[safeTheme] || THEME_LABELS.default;
@@ -679,6 +693,7 @@ function renderThemePickerActiveState(themeId) {
 function applyTheme(themeId) {
   const safeTheme = VALID_THEMES.includes(themeId) ? themeId : normalizeTheme(themeId);
   document.documentElement.dataset.theme = safeTheme;
+  document.documentElement.dataset.mode = getThemeMode(safeTheme);
   try {
     localStorage.setItem(LS_THEME_KEY, safeTheme);
   } catch {
@@ -5594,10 +5609,18 @@ async function init() {
     closeMobileSettingsModal();
     openVoiceModal();
   });
-  document.querySelectorAll("[data-theme-pick]").forEach((btn) => {
+  document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       sfx("tap");
-      onSelectTheme(btn.dataset.themePick);
+      const currentPalette = getThemePalette(getActiveTheme());
+      onSelectTheme(resolveThemeId(currentPalette, btn.dataset.themeMode));
+    });
+  });
+  document.querySelectorAll("[data-palette-pick]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      sfx("tap");
+      const currentMode = getThemeMode(getActiveTheme());
+      onSelectTheme(resolveThemeId(btn.dataset.palettePick, currentMode));
     });
   });
   document.getElementById("toggle-theme-sync")?.addEventListener("change", (e) => {

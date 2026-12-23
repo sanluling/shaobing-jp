@@ -167,52 +167,49 @@ export function mountDataSphere(canvas, stats = {}) {
   canvas.addEventListener("pointerleave", onLeave);
   window.addEventListener("resize", resize);
 
+  const parseColorRgb = (raw, fallback) => {
+    const s = String(raw || "").trim();
+    if (s.startsWith("#")) {
+      const hex = s.length === 4
+        ? s[1] + s[1] + s[2] + s[2] + s[3] + s[3]
+        : s.slice(1, 7);
+      if (/^[0-9a-fA-F]{6}$/.test(hex)) {
+        return [
+          parseInt(hex.slice(0, 2), 16),
+          parseInt(hex.slice(2, 4), 16),
+          parseInt(hex.slice(4, 6), 16)
+        ];
+      }
+    }
+    const m = s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (m) return [Number(m[1]), Number(m[2]), Number(m[3])];
+    return fallback;
+  };
+
+  let cachedPaletteKey = "";
+  let cachedPalette = null;
   const getPalette = () => {
-    const theme = document.documentElement.getAttribute("data-theme");
-    const dark = theme === "midnight" || theme === "dark";
-    if (dark) {
-      return {
-        ring: "rgba(229, 231, 235, 0.10)",
-        edge: "rgba(148, 163, 184, 0.20)",
-        n2: [96, 165, 250],
-        n1: [248, 113, 113],
-        mastered: [74, 222, 128]
-      };
-    }
-    if (theme === "washi") {
-      return {
-        ring: "rgba(44, 42, 39, 0.08)",
-        edge: "rgba(47, 93, 140, 0.14)",
-        n2: [47, 93, 140],
-        n1: [185, 68, 59],
-        mastered: [46, 125, 87]
-      };
-    }
-    if (theme === "matcha") {
-      return {
-        ring: "rgba(31, 46, 36, 0.08)",
-        edge: "rgba(61, 122, 83, 0.14)",
-        n2: [61, 122, 83],
-        n1: [190, 72, 68],
-        mastered: [47, 133, 90]
-      };
-    }
-    if (theme === "sakura") {
-      return {
-        ring: "rgba(51, 38, 42, 0.08)",
-        edge: "rgba(196, 92, 122, 0.14)",
-        n2: [196, 92, 122],
-        n1: [194, 56, 72],
-        mastered: [46, 133, 96]
-      };
-    }
-    return {
-      ring: "rgba(17, 17, 17, 0.06)",
-      edge: "rgba(17, 17, 17, 0.11)",
-      n2: [59, 91, 219],
-      n1: [217, 72, 72],
-      mastered: [22, 163, 74]
+    const root = document.documentElement;
+    const theme = root.getAttribute("data-theme") || "default";
+    const mode = root.getAttribute("data-mode") || "";
+    const key = `${theme}|${mode}`;
+    if (cachedPalette && cachedPaletteKey === key) return cachedPalette;
+
+    const dark = mode === "dark" || (!mode && (theme === "midnight" || theme === "dark"));
+    const cs = getComputedStyle(root);
+    const n2 = parseColorRgb(cs.getPropertyValue("--accent"), dark ? [96, 165, 250] : [59, 91, 219]);
+    const n1 = parseColorRgb(cs.getPropertyValue("--n1"), dark ? [248, 113, 113] : [217, 72, 72]);
+    const mastered = parseColorRgb(cs.getPropertyValue("--good"), dark ? [74, 222, 128] : [22, 163, 74]);
+
+    cachedPaletteKey = key;
+    cachedPalette = {
+      ring: dark ? "rgba(229, 231, 235, 0.11)" : "rgba(17, 17, 17, 0.07)",
+      edge: `rgba(${n2[0]}, ${n2[1]}, ${n2[2]}, ${dark ? 0.22 : 0.14})`,
+      n2,
+      n1,
+      mastered
     };
+    return cachedPalette;
   };
 
   const drawFrame = () => {

@@ -548,20 +548,130 @@ export const STUDY_FONT_SCALE_MIN = 80;
 export const STUDY_FONT_SCALE_MAX = 150;
 export const STUDY_FONT_SCALE_DEFAULT = 100;
 
-export const VALID_THEMES = ["default", "washi", "matcha", "sakura", "midnight"];
-export const THEME_META_COLORS = {
-  default: "#f4f4f5",
-  washi: "#F7F3EA",
-  matcha: "#F1F5F0",
-  sakura: "#FDF6F7",
-  midnight: "#111827"
-};
+export const THEME_PALETTES = [
+  {
+    id: "default",
+    name: "默认极简",
+    lightId: "default",
+    darkId: "midnight",
+    lightMeta: "#f4f4f5",
+    darkMeta: "#111827",
+    lightDots: ["#f4f4f5", "#2f4fd0"],
+    darkDots: ["#111827", "#60A5FA"]
+  },
+  {
+    id: "washi",
+    name: "和纸暖调",
+    lightId: "washi",
+    darkId: "washi-dark",
+    lightMeta: "#F7F3EA",
+    darkMeta: "#1A1714",
+    lightDots: ["#F7F3EA", "#2F5D8C"],
+    darkDots: ["#1A1714", "#7FB0DC"]
+  },
+  {
+    id: "matcha",
+    name: "抹茶竹青",
+    lightId: "matcha",
+    darkId: "matcha-dark",
+    lightMeta: "#F1F5F0",
+    darkMeta: "#121A15",
+    lightDots: ["#F1F5F0", "#3D7A53"],
+    darkDots: ["#121A15", "#84B86E"]
+  },
+  {
+    id: "sakura",
+    name: "樱花雾粉",
+    lightId: "sakura",
+    darkId: "sakura-dark",
+    lightMeta: "#FDF6F7",
+    darkMeta: "#1C1418",
+    lightDots: ["#FDF6F7", "#C45C7A"],
+    darkDots: ["#1C1418", "#F093B0"]
+  },
+  {
+    id: "miku",
+    name: "初音未来",
+    lightId: "miku",
+    darkId: "miku-dark",
+    lightMeta: "#EDF7F7",
+    darkMeta: "#101518",
+    lightDots: ["#EDF7F7", "#39C5BB"],
+    darkDots: ["#101518", "#39C5BB"]
+  },
+  {
+    id: "fuji",
+    name: "藤紫星夜",
+    lightId: "fuji",
+    darkId: "fuji-dark",
+    lightMeta: "#F5F3FA",
+    darkMeta: "#14121E",
+    lightDots: ["#F5F3FA", "#6D4EC2"],
+    darkDots: ["#14121E", "#A78BFA"]
+  },
+  {
+    id: "amber",
+    name: "琥珀秋枫",
+    lightId: "amber",
+    darkId: "amber-dark",
+    lightMeta: "#FBF6EE",
+    darkMeta: "#1A140F",
+    lightDots: ["#FBF6EE", "#B45309"],
+    darkDots: ["#1A140F", "#F59E42"]
+  },
+  {
+    id: "sumi",
+    name: "纯墨专注",
+    lightId: "sumi",
+    darkId: "sumi-dark",
+    lightMeta: "#F7F7F7",
+    darkMeta: "#0C0C0E",
+    lightDots: ["#F7F7F7", "#18181B"],
+    darkDots: ["#0C0C0E", "#E4E4E7"]
+  }
+];
+
+export const VALID_THEMES = THEME_PALETTES.flatMap((p) => [p.lightId, p.darkId]);
+export const THEME_META_COLORS = Object.fromEntries(
+  THEME_PALETTES.flatMap((p) => [
+    [p.lightId, p.lightMeta],
+    [p.darkId, p.darkMeta]
+  ])
+);
+export const THEME_LABELS = Object.fromEntries(
+  THEME_PALETTES.flatMap((p) => [
+    [p.lightId, `${p.name}・日`],
+    [p.darkId, `${p.name}・夜`]
+  ])
+);
+
+const DARK_THEME_SET = new Set(THEME_PALETTES.map((p) => p.darkId));
+const THEME_TO_PALETTE = new Map(
+  THEME_PALETTES.flatMap((p) => [
+    [p.lightId, p.id],
+    [p.darkId, p.id]
+  ])
+);
+const PALETTE_BY_ID = new Map(THEME_PALETTES.map((p) => [p.id, p]));
 
 export function normalizeTheme(raw) {
   const val = String(raw || "").trim();
   if (val === "light") return "default";
   if (val === "dark") return "midnight";
   return VALID_THEMES.includes(val) ? val : "default";
+}
+
+export function getThemeMode(themeId) {
+  return DARK_THEME_SET.has(normalizeTheme(themeId)) ? "dark" : "light";
+}
+
+export function getThemePalette(themeId) {
+  return THEME_TO_PALETTE.get(normalizeTheme(themeId)) || "default";
+}
+
+export function resolveThemeId(paletteId, mode) {
+  const pal = PALETTE_BY_ID.get(String(paletteId || "").trim()) || THEME_PALETTES[0];
+  return String(mode || "").trim() === "dark" ? pal.darkId : pal.lightId;
 }
 
 export function resolveStudyFontScale(raw) {
